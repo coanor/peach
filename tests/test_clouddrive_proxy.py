@@ -110,13 +110,14 @@ class ProxyTests(_Server):
         self.assertEqual([row['name'] for row in result['accounts'][0]['libraries']], ['收藏', '精选'])
         self.assertEqual(result['unlinked'][0]['root'], 'Z:\\Missing')
 
-    def test_save_preserves_other_fields_unknown_fields_and_password(self):
+    def test_changing_proxy_endpoint_preserves_other_fields_and_removes_old_password(self):
         before = self.fake.configs['one'].SerializeToString()
         account = proxy.read(self.config)['accounts'][0]
         result = proxy.save(self.config, dict(id=account['id'], revision=account['revision'],
             data={**account['data'], 'port': 7891}))
         expected = pb.CloudAPIConfig.FromString(before)
         expected.dataProxy.port = 7891
+        expected.dataProxy.ClearField('password')
         self.assertEqual(self.fake.configs['one'], expected)
         self.assertEqual(result['data']['port'], 7891)
         self.assertNotIn('private-proxy-password', str(result))
@@ -139,6 +140,15 @@ class ProxyTests(_Server):
             api={'mode': 'socks5', 'host': 'localhost', 'port': 1080, 'password': 'new-secret'},
             data={**account['data'], 'clear_password': True}))
         self.assertEqual(self.fake.configs['one'].apiProxy.password, 'new-secret')
+        self.assertFalse(result['data']['password_set'])
+
+    def test_remove_stored_password_only_updates_selected_proxy(self):
+        account = proxy.read(self.config)['accounts'][0]
+        expected = pb.CloudAPIConfig.FromString(self.fake.configs['one'].SerializeToString())
+        expected.dataProxy.ClearField('password')
+        result = proxy.save(self.config, dict(id=account['id'], revision=account['revision'],
+                                              remove_password='data'))
+        self.assertEqual(self.fake.configs['one'], expected)
         self.assertFalse(result['data']['password_set'])
 
     def test_proxy_host_and_port_validation_prevents_writes(self):

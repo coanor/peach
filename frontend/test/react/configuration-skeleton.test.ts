@@ -16,6 +16,15 @@ const card = (root: ParentNode, name: string) => root.querySelector(`section[ari
 
 afterEach(() => localStorage.clear());
 
+it('AI 接入加载时四张服务卡各有一个文字标题和可访问名称', () => {
+  const root = draw('AI 接入');
+  const names = ['Claude', 'OpenAI', 'DeepSeek', 'OpenCode'];
+  expect(sections(root)).toEqual([...names, '任务与提示词', 'AI 用量']);
+  for (const name of names) {
+    expect(card(root, name).firstElementChild?.textContent).toBe(name);
+  }
+});
+
 describe('来源凭据骨架', () => {
   it('站点行取自静态登记，名字写真名；没有记录时按都没配，必填的展开', () => {
     const credentials = card(draw('来源与订阅'), '来源凭据');
@@ -29,6 +38,21 @@ describe('来源凭据骨架', () => {
     // 展开的那几行画出各自要填的字段。
     const fields = [...credentials.querySelectorAll('span.text-body-medium')].map(node => node.textContent);
     for (const row of required) expect(fields).toEqual(expect.arrayContaining(row.fields!));
+  });
+
+  it('只在该来源上次可用浏览器登录时折起手动表单，兼容旧记录', () => {
+    const provider = CREDENTIAL_PROVIDERS.find(row => row.requirement === 'required' && row.browser_login)!;
+    const sourceRow = () => [...draw('来源与订阅').querySelectorAll('b')]
+      .find(name => name.textContent === provider.label)!.parentElement!.parentElement!;
+    rememberShape('credentials', { done: [] });
+    const manual = sourceRow();
+    expect(manual.querySelectorAll('.ui-configuration-skeleton-input')).toHaveLength(provider.fields!.length);
+    expect(manual.textContent).not.toContain('在浏览器登录并连接');
+    rememberShape('credentials', { done: [], browserLogin: [provider.provider] });
+    const browser = sourceRow();
+    expect(browser.querySelector('button')?.textContent).toContain('在浏览器登录并连接');
+    expect(browser.textContent).toContain('手动提供登录凭据');
+    expect(browser.querySelectorAll('.ui-configuration-skeleton-input')).toHaveLength(0);
   });
 
   it('上次记下已配好的来源收起，其余照登记', () => {
@@ -58,14 +82,14 @@ describe('随配置变化的分区按上次记录的结构画', () => {
     rememberShape('media', { folders: [3, 1], cloud: true });
     const root = draw('媒体库与入库');
     expect([...card(root, '媒体库与目录').querySelectorAll('[data-library-block]')].map(block => block.querySelectorAll('[data-folder-row]').length)).toEqual([3, 1]);
-    expect(sections(root)).toEqual(['媒体库与目录', 'CloudDrive 代理', '自动发现新文件', '番号识别规则', '视频预览']);
+    expect(sections(root)).toEqual(['媒体库与目录', 'CloudDrive 代理', '自动发现新文件', '番号识别规则', '视频预览', '视频播放']);
   });
 
   it('下载渠道：没有记录时只有浏览器添加，有记录时按网盘画出云下载与 PikPak', () => {
     expect(sections(draw('下载渠道'))).toEqual(['浏览器添加 JAV']);
-    rememberShape('downloads', { cloud: true, has115: true, pikpak: true, pikpakRoots: false, pikpakLoggedIn: false, browserLogin: true });
+    rememberShape('downloads', { cloud: true, has115: true, pikpak: true, pikpakRoots: false, pikpakLoggedIn: false, browserLogin: true, localDownload: true });
     const root = draw('下载渠道');
-    expect(sections(root)).toEqual(['云下载', 'PikPak 账号', '浏览器添加 JAV']);
+    expect(sections(root)).toEqual(['PikPak 账号', '云下载', '本地下载', '浏览器添加 JAV']);
     expect([...card(root, 'PikPak 账号').querySelectorAll('button')].map(key => key.textContent)).toEqual(['用浏览器登录', '登录']);
   });
 
@@ -102,13 +126,13 @@ describe('整页配置记下的结构', () => {
     access: { mode: 'password', revision: 'r' },
     tunnel: { enabled: false, state: 'stopped', url: '', error: '', available: true, mode: 'named', hostname: '', token_set: false, named_available: true },
     peach_proxy: { mode: 'proxy', proxy_saved: true, needs_selection: false },
-    downloads: { media_sources: ['local', 'pikpak'], pikpak_roots: ['/'], pikpak: { logged_in: true }, pikpak_browser: { available: false } },
+    downloads: { config: { clouddrive_address: '' }, media_sources: ['local', 'pikpak'], pikpak_roots: ['/'], pikpak: { logged_in: true }, pikpak_browser: { available: false } },
   } as unknown as ConfigurationData;
 
   it('从配置算出几块、哪种表单，不含任何值', () => {
-    expect(downloadsShape(data)).toEqual({ cloud: true, has115: false, pikpak: true, pikpakRoots: true, pikpakLoggedIn: true, browserLogin: false });
+    expect(downloadsShape(data)).toEqual({ cloud: true, has115: false, pikpak: true, pikpakRoots: true, pikpakLoggedIn: true, browserLogin: false, localDownload: true, localFolderPicker: false });
     expect(networkShape(data)).toEqual({ port: false, addresses: 0, networkEditable: false, lan: false,
-      proxyAddress: true, access: 'password', tunnelNamed: true, tunnelNamedMode: true, tunnelNote: false });
+      proxyAddress: true, access: 'password', tunnelNamed: true, tunnelNamedMode: true, tunnelNote: false, apiToken: false });
     expect(maintenanceShape(data)).toMatchObject({ facts: ['版本', 'FFmpeg'], reporting: false, uninstall: false, storageRows: 0 });
   });
 
@@ -117,8 +141,8 @@ describe('整页配置记下的结构', () => {
     expect([...fresh.querySelectorAll('span.text-body-medium')].map(node => node.textContent)).toEqual(['设置访问密码 *', '确认访问密码 *']);
     rememberShape('network', networkShape(data));
     const root = draw('网络与访问');
-    expect(sections(root)).toEqual(['访问密码', 'Cloudflare 公网入口', 'Peach 代理']);
+    expect(sections(root)).toEqual(['访问密码', '已登录的设备', 'Cloudflare 公网入口', 'Peach 代理']);
     expect([...card(root, '访问密码').querySelectorAll('span.text-body-medium')].map(node => node.textContent))
-      .toEqual(['当前访问密码 *', '新访问密码 *', '确认新访问密码 *']);
+      .toEqual(['当前访问密码 *', '新访问密码 *', '确认访问密码 *']);
   });
 });

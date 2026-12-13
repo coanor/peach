@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Browser } from 'playwright-core';
-import { configurationBody, expectBody, layout, settle, visit, VIEWPORTS } from './harness.ts';
+import { CONFIGURATION_ROUTE, configurationBody, expectBody, layout, settle, visit, VIEWPORTS } from './harness.ts';
 import { followCredential, installDesignBrowser, openActivity, openFollowManage, settledRun } from './design-fixture.ts';
 import { openHome, openPanel, PANEL } from './settings-fixture.ts';
 
@@ -127,10 +127,8 @@ describe('设计决定：配置控件', () => {
         assert.equal(await original.evaluate((node) => node.isConnected), true);
         assert.match(await surface.evaluate((node) => getComputedStyle(node).transitionDuration), /0.3s/);
         await tabs.getByRole('tab', { name: '添加关注', exact: true }).press('ArrowRight');
-        await tabs.getByRole('tab', { name: '标签管理', selected: true }).waitFor();
-        await tabs.getByRole('tab', { name: '标签管理', exact: true }).press('ArrowRight');
         await tabs.getByRole('tab', { name: '关注列表', selected: true }).waitFor();
-        assert.equal(await tabs.getByRole('tab').count(), 3);
+        assert.equal(await tabs.getByRole('tab').count(), 2);
         assert.equal(await surface.count(), 1);
         await page.emulateMedia({ reducedMotion: 'reduce' });
         assert.equal(await surface.evaluate((node) => getComputedStyle(node).transitionDuration), '0s');
@@ -138,7 +136,7 @@ describe('设计决定：配置控件', () => {
         const managementSurface = navigation.locator('[data-pill-thumb]');
         const managementOriginal = await managementSurface.elementHandle();
         assert.ok(managementOriginal);
-        await navigation.getByRole('button', { name: '任务中心', exact: true }).click();
+        await navigation.getByRole('link', { name: '任务中心', exact: true }).click();
         await page.waitForURL((url) => url.pathname === '/tasks');
         await page.getByRole('heading', { name: '任务中心', exact: true }).waitFor();
         assert.equal(await managementOriginal.evaluate((node) => node.isConnected), true);
@@ -148,13 +146,14 @@ describe('设计决定：配置控件', () => {
       } finally { await opened.close(); }
     });
 
-    it(`页面页签复用 PillTabList 选中层并保留方向键导航（${viewport.name}）`, { timeout: 60_000 }, async () => {
+    it(`资料类型链接共用滑动选中层，支持 Tab 和 Enter 导航（${viewport.name}）`, { timeout: 60_000 }, async () => {
       const opened = await visit(browser, '/studios', viewport);
       try {
         const page = opened.page;
         await page.emulateMedia({ reducedMotion: 'no-preference' });
-        const tabs = page.getByRole('tablist', { name: '资料类型' });
-        const surface = tabs.locator(':scope > span[aria-hidden="true"]');
+        const navigation = page.getByRole('navigation', { name: '资料类型' });
+        const surface = navigation.locator('[data-pill-thumb]');
+        const selectedLink = navigation.locator('a[aria-current="page"]');
         await surface.waitFor();
         const original = await surface.elementHandle();
         assert.ok(original);
@@ -162,23 +161,31 @@ describe('设计决定：配置控件', () => {
           properties: getComputedStyle(node).transitionProperty }));
         assert.match(style.properties, /transform/);
         assert.ok(style.duration.split(',').every((value) => value.trim() === '0.3s'));
-        await tabs.getByRole('tab', { name: '事务所', exact: true }).click();
+        await navigation.getByRole('link', { name: '事务所', exact: true }).click();
         await page.waitForURL((url) => url.pathname === '/agencies');
-        await tabs.getByRole('tab', { name: '事务所', selected: true }).waitFor();
+        assert.equal(await selectedLink.getAttribute('href'), '/agencies');
         // 等的就是开头取到的那一块选中层滑到位并停下：读它自己的父元素，不按标签名另找一排。
         await page.waitForFunction((thumb) => {
-          const selected = thumb.parentElement!.querySelector('[aria-selected="true"]')!.getBoundingClientRect();
+          const selected = thumb.parentElement!.querySelector('[aria-current="page"]')!.getBoundingClientRect();
           const pane = thumb.getBoundingClientRect();
           return thumb.getAnimations().length === 0
             && Math.abs(selected.left - pane.left) <= 1 && Math.abs(selected.width - pane.width) <= 1;
         }, original);
         assert.equal(await original.evaluate((node) => node.isConnected), true);
-        const selected = await tabs.getByRole('tab', { selected: true }).boundingBox();
+        const selected = await selectedLink.boundingBox();
         const pane = await surface.boundingBox();
         assert.ok(selected && pane && Math.abs(selected.x - pane.x) <= 1 && Math.abs(selected.width - pane.width) <= 1);
-        await tabs.getByRole('tab', { selected: true }).press('ArrowLeft');
+        await selectedLink.focus();
+        await page.keyboard.press('Shift+Tab');
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('href')), '/series');
+        await page.keyboard.press('Enter');
+        await page.waitForURL((url) => url.pathname === '/series');
+        await selectedLink.focus();
+        await page.keyboard.press('Shift+Tab');
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('href')), '/studios');
+        await page.keyboard.press('Enter');
         await page.waitForURL((url) => url.pathname === '/studios');
-        await tabs.getByRole('tab', { name: '厂牌', selected: true }).waitFor();
+        assert.equal(await selectedLink.getAttribute('href'), '/studios');
         await page.emulateMedia({ reducedMotion: 'reduce' });
         assert.equal(await surface.evaluate((node) => getComputedStyle(node).transitionDuration), '0s');
         assert.deepEqual((await layout(page)).offenders, []);
@@ -267,7 +274,7 @@ describe('设计决定：配置控件', () => {
       const opened = await visit(browser, '/settings/library', viewport);
       try {
         const page = opened.page;
-        await page.route('**/api/configuration', async (route) => {
+        await page.route(CONFIGURATION_ROUTE, async (route) => {
           const data = await (await route.fetch()).json();
           const paths = ['R:\\media', 'B:\\', 'A:\\'];
           await route.fulfill({ json: { ...data, editable: true, windows: true, media_dirs: paths, media_sources: paths.map((path, index) => ({
@@ -329,8 +336,9 @@ describe('设计决定：配置控件', () => {
         const unselected = nav.getByRole('tab', { selected: false }).first();
         await unselected.hover();
         await settle(page);
-        assert.notEqual(await unselected.evaluate((node) => getComputedStyle(node).backgroundColor), fill);
-        assert.equal(await unselected.evaluate((node) => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
+        const hoverFill = await unselected.evaluate((node) => getComputedStyle(node).backgroundColor);
+        assert.notEqual(hoverFill, fill);
+        assert.notEqual(hoverFill, 'rgba(0, 0, 0, 0)');
         assert.deepEqual((await layout(page)).offenders, []);
         await page.screenshot({ path: `../build/agent-verification/browser/${path.slice(1)}-navigation-${viewport.name}.png`, fullPage: true });
         assert.deepEqual(opened.problems, []);
@@ -340,7 +348,7 @@ describe('设计决定：配置控件', () => {
 
   it('大量已完成后继可通过键盘展开和收起', { timeout: 60_000 }, async () => {
     const parent = settledRun(1000, 'succeeded', '订阅源拉取');
-    const children = Array.from({ length: 20 }, (_, index) => ({ ...settledRun(index + 1, 'succeeded', '补全资料图片'),
+    const children = Array.from({ length: 20 }, (_, index) => ({ ...settledRun(index + 1, 'succeeded', '资料图片补全'),
       parent_run_id: parent.id, root_run_id: parent.id, followup_key: `entity-avatar:${index}`, followup_depth: 1 }));
     const opened = await openActivity(browser, [parent, ...children]);
     try {

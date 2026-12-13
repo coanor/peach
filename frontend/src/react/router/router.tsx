@@ -26,6 +26,8 @@ import {
 import { createPortal, flushSync } from 'react-dom';
 import type { RootOptions } from 'react-dom/client';
 import { Route, Router, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
+import { esc } from '../../core';
+import { t } from '../../i18n';
 
 import {
   failManagedRoute, listenManagedEntry, managedEntries, navigationBackground, OVERLAY_PATHS, peachHistory,
@@ -38,8 +40,11 @@ import { LibraryProcessingDock } from '../library-processing/library-processing-
 import { NetworkBanner } from '../network-banner';
 import { TutorialCenter } from '../onboarding/tutorial-center';
 import { ClientUpdateBanner } from '../client-updates';
+import { ReleaseNotice } from '../release-notice';
+import { showToast } from '../toaster';
 import { SettingsMatch } from './pages/settings';
 import { CatalogChrome } from './pages/catalog';
+import { MediaDirectoryBrowser } from '../catalog-folders/media-directory';
 import {
   BROWSE_ROUTES, CATALOG_PATHS, CATALOG_ROUTES, ENTITY_ROUTES, IMMERSE_ROUTES, INDEX_ROUTES, MANAGED_ROUTES, REDIRECT_ROUTES,
   isManagedPath, isRoutedPath, managedPage,
@@ -133,6 +138,11 @@ class SurfaceBoundary extends Component<{ entry: ManagedEntry; children: ReactNo
 
   override componentDidCatch(): void {
     failManagedRoute(this.props.entry.container, this.props.entry.revision);
+    showToast('managed-surface-error', {
+      html: `<span data-copy-key="shell.errorPage.surfaceFailed">${esc(t('shell:errorPage.surfaceFailed'))}</span>`,
+      alert: true, timeout: Infinity,
+      action: { label: t('shell:errorPage.surfaceReload'), run: () => window.location.reload() },
+    });
   }
 
   override render(): ReactNode {
@@ -229,11 +239,13 @@ export function RouterRoot({ children, actions = null, background, processing = 
         <PeachRouter>
           <ManagedSurface />
           <CatalogChrome />
+          <MediaDirectoryBrowser />
           <QueueRequests />
           {processing && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
           {processing && actions ? <NetworkBanner /> : null}
           {processing && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
           {processing && actions ? <TutorialCenter actions={actions} /> : null}
+          {processing && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
           <RouteGroups>{children}</RouteGroups>
         </PeachRouter>
       </ShellActionsContext.Provider>

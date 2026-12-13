@@ -8,8 +8,7 @@
  * 的主动作，和分区底部操作条一样排在最右；没有重试的行，链接也落在同一个位置。
  *
  * 时间分两种：服务自己记下的起点写「自 … 起」；服务不记失败时刻的，写这一次运行里第一次
- * 读到它的时刻「发现于 …」，两者不混用。没有问题时整段不画，取数失败也不画：服务连不上时
- * 页面顶上已经有一条读取失败。 */
+ * 读到它的时刻「发现于 …」，两者不混用。只有确认没有问题才隐藏整段。 */
 import { useId } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RiArrowRightLine } from '@remixicon/react';
@@ -17,43 +16,35 @@ import { RiArrowRightLine } from '@remixicon/react';
 import { Button } from '@/components/base/buttons/button';
 import { LinkButton } from '@/components/base/buttons/link-button';
 
-import { apiGet, apiSend, errorMessage } from '../../api';
+import { apiSend, errorMessage } from '../../api';
+import { withBackoff } from '../../polling';
+import { codedText } from '../../core/server-text';
 import { Note } from '../components/note';
+import { QueryErrorNote } from '../components/query-error-note';
 import { busyProps } from '../settings/use-action';
-import { momentText } from './tasks';
+import { BACKGROUND_ISSUES_KEY, fetchBackgroundIssues, momentText, type BackgroundIssue } from './tasks';
+import { t } from '../../i18n';
 
-export const BACKGROUND_ISSUES_URL = '/api/background-issues';
-export const BACKGROUND_ISSUES_KEY = ['background-issues'] as const;
-
-export interface BackgroundIssue {
-  key: string;
-  title: string;
-  href: string;
-  /** 链接文案，写具体去处，例如「打开推送设置」。 */
-  link_label: string;
-  /** 服务自己记下的起点；不记的服务是 null。 */
-  since: string | null;
-  /** 这一次运行里第一次读到这一项的时刻。 */
-  noticed_at: string;
-  retry: string | null;
-  retry_available: boolean;
-}
+export { BACKGROUND_ISSUES_URL, type BackgroundIssue } from './tasks';
+/** 后台问题每 30 秒读一次；读失败按连续失败次数退避。 */
+export const backgroundIssuesInterval = withBackoff<{ issues: BackgroundIssue[] }>(() => 30_000);
 
 export function BackgroundIssues() {
   const id = useId();
   const query = useQuery({
     queryKey: BACKGROUND_ISSUES_KEY,
-    queryFn: ({ signal }) => apiGet<{ issues: BackgroundIssue[] }>(BACKGROUND_ISSUES_URL, signal),
-    refetchInterval: 30_000,
+    queryFn: ({ signal }) => fetchBackgroundIssues(signal),
+    refetchInterval: backgroundIssuesInterval,
   });
   const issues = query.data?.issues || [];
-  if (!issues.length) return null;
+  if (!issues.length && !query.error) return null;
   return (
     <section aria-labelledby={id} className="flex min-w-0 flex-col gap-3">
-      <h3 id={id} className="text-title-2-medium text-text-primary">需要处理</h3>
-      <ul className="flex min-w-0 flex-col gap-3">
+      <h3 id={id} className="text-title-2-medium text-text-primary">{t('manage:backgroundIssues.title')}</h3>
+      {query.error ? <QueryErrorNote titleKey="manage:backgroundIssues.loadFailed" query={query} /> : null}
+      {issues.length ? <ul className="flex min-w-0 flex-col gap-3">
         {issues.map((issue) => <li key={issue.key}><IssueRow issue={issue} /></li>)}
-      </ul>
+      </ul> : null}
     </section>
   );
 }
@@ -64,18 +55,18 @@ function IssueRow({ issue }: { issue: BackgroundIssue }) {
     mutationFn: () => apiSend(issue.retry!, {}),
     onSuccess: () => { void client.invalidateQueries({ queryKey: BACKGROUND_ISSUES_KEY }) },
   });
-  const moment = issue.since ? `自 ${momentText(issue.since)} 起` : `发现于 ${momentText(issue.noticed_at)}`;
+  const moment = issue.since ? t('manage:backgroundIssues.since', { time: momentText(issue.since) }) : t('manage:backgroundIssues.detectedAt', { time: momentText(issue.noticed_at) });
   return (
-    <Note tone="error" title={issue.title} action={
+    <Note tone={issue.severity ?? 'error'} title={codedText(issue, 'title')} action={
       <div className="flex flex-wrap items-center gap-2">
-        <LinkButton href={issue.href} size="small" trailingIcon={RiArrowRightLine}>{issue.link_label}</LinkButton>
+        <LinkButton href={issue.href} size="small" trailingIcon={RiArrowRightLine}>{codedText(issue, 'link_label')}</LinkButton>
         {issue.retry
           ? <Button variant="secondary" size="small" disabled={!issue.retry_available}
-              {...busyProps(retry.isPending)} onClick={() => retry.mutate()}>立即重试</Button>
+              {...busyProps(retry.isPending)} onClick={() => retry.mutate()}>{t('manage:shared.retryNow')}</Button>
           : null}
       </div>
     }>
-      {retry.error ? `${moment}\n没有重试：${errorMessage(retry.error)}` : moment}
+      {retry.error ? t('manage:backgroundIssues.retryFailed', { moment, error: errorMessage(retry.error) }) : moment}
     </Note>
   );
 }

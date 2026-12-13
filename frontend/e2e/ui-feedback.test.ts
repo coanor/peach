@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { Browser } from 'playwright-core';
-import { launch, layout, settle, VIEWPORTS, visit } from './harness.ts';
+import { CONFIGURATION_ROUTE, launch, layout, settle, VIEWPORTS, visit } from './harness.ts';
 
 /* 每个分区取一块不随本机配置出没的卡：骨架按终态结构画，随配置变的卡（下载渠道的「云下载」
    跟着媒体库里有没有网盘）照本机上次记下的结构画，新开的浏览器里没有记录，按最小结构画。 */
@@ -15,12 +15,116 @@ describe('等待反馈与文件夹模式', () => {
   let browser: Browser;
   before(async () => { browser = await launch() });
   after(async () => { await browser?.close() });
+  it('反馈入口分别绘制半透明前景与底色，悬停和键盘聚焦时恢复实色', async () => {
+    const viewport = VIEWPORTS.find(row => !row.mobile)!;
+    const opened = await visit(browser, '/', viewport);
+    try {
+      const { page } = opened;
+      const launcher = page.locator('[data-feedback-launcher] > button');
+      await launcher.waitFor();
+      const paint = () => launcher.evaluate(button => {
+        const style = getComputedStyle(button);
+        const context = document.createElement('canvas').getContext('2d')!;
+        const alpha = (color: string) => {
+          context.clearRect(0, 0, 1, 1);
+          context.fillStyle = color;
+          context.fillRect(0, 0, 1, 1);
+          return context.getImageData(0, 0, 1, 1).data[3];
+        };
+        return { opacity: style.opacity, background: alpha(style.backgroundColor),
+          text: alpha(getComputedStyle(button.querySelector('span')!).color),
+          icon: alpha(getComputedStyle(button.querySelector('svg path')!).fill) };
+      });
+      const idle = await paint();
+      assert.equal(idle.opacity, '1');
+      assert.ok(idle.background > 0 && idle.background < idle.text && idle.text < 255);
+      assert.equal(idle.text, idle.icon);
+      const solid = { opacity: '1', background: 255, text: 255, icon: 255 };
+      await launcher.hover();
+      await launcher.evaluate(button => Promise.allSettled(button.getAnimations().map(animation => animation.finished)));
+      assert.deepEqual(await paint(), solid);
+      await page.mouse.move(0, 0);
+      await page.keyboard.press('Tab');
+      await launcher.focus();
+      assert.equal(await launcher.evaluate(button => button.matches(':focus-visible')), true);
+      await launcher.evaluate(button => Promise.allSettled(button.getAnimations().map(animation => animation.finished)));
+      assert.deepEqual(await paint(), solid);
+    } finally { await opened.close(); }
+  });
+
+  it('反馈访问受限时在填写前显示一条原因并禁用提交', async () => {
+    const viewport = VIEWPORTS.find(row => !row.mobile)!;
+    const opened = await visit(browser, '/', viewport, async page => {
+      await page.route('**/api/app-feedback/{environment,diagnostics}', route => route.fulfill({
+        status: 401, json: { message_code: 'api.feedback.accessRequired' },
+      }));
+    });
+    try {
+      const { page } = opened;
+      await page.getByRole('button', { name: '反馈', exact: true }).click();
+      const form = page.locator('[data-peach-feedback]');
+      const reason = form.getByRole('note').getByText(/请在运行 Peach 的电脑上打开「反馈」/);
+      await reason.waitFor();
+      assert.equal(await reason.count(), 1);
+      assert.equal(await form.getByText('未能读取诊断信息，可以手动补充。', { exact: true }).count(), 0);
+      assert.equal(await form.locator('button[type=submit]').isDisabled(), true);
+    } finally { await opened.close(); }
+  });
   for (const viewport of VIEWPORTS) {
+    it(`${viewport.name} 反馈正文滚动时标题、关闭和发送操作保持可见`, async () => {
+      const opened = await visit(browser, '/settings/library', viewport, page => page.addInitScript(() => {
+        navigator.mediaDevices.getDisplayMedia = () => Promise.reject(new DOMException('Cancelled', 'NotAllowedError'));
+      }));
+      try {
+        const { page } = opened;
+        await page.getByRole('button', { name: '反馈', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: '发送反馈' });
+        const title = dialog.getByRole('heading', { name: '发送反馈' });
+        const close = dialog.getByRole('button', { name: '关闭', exact: true });
+        const body = dialog.locator('[data-feedback-body]');
+        await title.waitFor();
+        await settle(page);
+        await dialog.evaluate(async node => {
+          const surface = node.closest('[data-modal-surface]')!;
+          await Promise.allSettled(surface.getAnimations().map(animation => animation.finished));
+        });
+        const titleTop = (await title.boundingBox())!.y;
+        const closeTop = (await close.boundingBox())!.y;
+        const footer = dialog.locator('[data-modal-footer]');
+        const footerBox = await footer.boundingBox();
+        const track = dialog.locator('form[data-peach-feedback] > [data-overlay-track="y"]:not([hidden])');
+        await track.waitFor();
+        const trackBox = (await track.boundingBox())!;
+        const bodyBox = (await body.boundingBox())!;
+        assert.ok(trackBox.y >= bodyBox.y && trackBox.y + trackBox.height <= bodyBox.y + bodyBox.height);
+        const outerScroll = await dialog.evaluate(node => {
+          node.scrollTop = node.scrollHeight;
+          return node.scrollTop;
+        });
+        assert.equal(outerScroll, 0);
+        const field = dialog.getByRole('textbox', { name: '标题' });
+        const fieldTop = (await field.boundingBox())!.y;
+        const scrolled = await body.evaluate(node => {
+          node.scrollTop = node.scrollHeight;
+          return node.scrollTop;
+        });
+        assert.ok(scrolled > 0);
+        assert.ok((await field.boundingBox())!.y < fieldTop);
+        assert.equal((await title.boundingBox())!.y, titleTop);
+        assert.equal((await close.boundingBox())!.y, closeTop);
+        assert.deepEqual(await footer.boundingBox(), footerBox);
+        await dialog.locator('form[data-peach-feedback] > [data-modal-edges] .ui-ov-edge-top').waitFor({ state: 'visible' });
+        assert.equal(await dialog.locator('form[data-peach-feedback] > [data-modal-edges] .ui-ov-edge-bottom').isVisible(), false);
+        await close.click();
+        await dialog.waitFor({ state: 'hidden' });
+      } finally { await opened.close(); }
+    });
+
     for (const [key, name, title] of sections) it(`${viewport.name} ${name} 的首屏骨架保持分区与边界`, async () => {
       let release = () => {};
       const held = new Promise<void>(resolve => { release = resolve });
       const opened = await visit(browser, `/settings/${key}`, viewport, async page => {
-        await page.route('**/api/configuration', async route => { await held; await route.continue() });
+        await page.route(CONFIGURATION_ROUTE, async route => { await held; await route.continue() });
       });
       try {
         const { page } = opened;

@@ -6,9 +6,9 @@ set -euo pipefail
 
 SCOPE="${1:-auto}"
 case "$SCOPE" in
-    full|auto|follow|catalog|media|sync|metadata|tooling|web|checks|core|packaging) ;;
+    full|auto|follow|catalog|media|sync|metadata|tooling|delivery|web|checks|core|packaging) ;;
     *)
-        echo "未知测试域：$SCOPE（可选 full、auto、follow、catalog、media、sync、metadata、tooling、web）" >&2
+        echo "未知测试域：$SCOPE（可选 full、auto、follow、catalog、media、sync、metadata、tooling、delivery、web、checks、core、packaging）" >&2
         exit 2
         ;;
 esac
@@ -60,4 +60,8 @@ if [[ "$LOADED_MODULE" != "$SOURCE_ROOT/"* ]]; then
 fi
 
 echo "Peach source: $LOADED_MODULE"
-exec "$PYTHON" scripts/test_runner.py --scope "$SCOPE" ${JOBS[@]+"${JOBS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}
+STATUS=0
+"$PYTHON" scripts/test_runner.py --scope "$SCOPE" ${JOBS[@]+"${JOBS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} || STATUS=$?
+# 末行固定回显退出码：输出被截断或经管道转交时，成败仍能从最后一行读到。
+echo "Peach test exit: $STATUS"
+exit "$STATUS"

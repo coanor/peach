@@ -91,6 +91,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Sentry reporting config is missing or invalid.
 
 $BuildMode = @('--onefile')
 $BuildDestination = $OutputPath
+# 独立包用 onedir：托盘会自启动子服务进程，onefile 下每起一个进程都要把整包重新解到临时目录。
 if ($Standalone) {
     $BuildMode = @('--onedir', '--add-data', "$(Join-Path $PSScriptRoot 'standalone.txt');.")
     $BuildDestination = Split-Path -Parent $OutputPath
@@ -138,6 +139,9 @@ if ($Standalone) {
     }
 }
 $ResourceArguments = @()
+& (Join-Path $PSScriptRoot 'build_windows_webview.ps1')
+$WebViewRuntime = Join-Path $ProjectRoot 'build/windows-webview'
+$ResourceArguments += @('--add-data', "${WebViewRuntime};tools/peach-webview")
 $AmaneRuntime = Join-Path $BuildPath 'amane-runtime'
 & $Python -X utf8 (Join-Path $PSScriptRoot 'build_amane_runtime.py') --destination $AmaneRuntime `
     --work (Join-Path $BuildPath 'amane-build')
@@ -162,7 +166,15 @@ foreach ($ResourceEntry in $ResourceEntries) {
     (Join-Path $ProjectRoot 'scripts\build_app_entry.py')
 if ($LASTEXITCODE -ne 0) { throw 'Peach build failed.' }
 if ($Standalone) {
-    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'docs/TESTING_DESKTOP.md') -Destination (Join-Path $OutputPath '开始使用.md')
+    # OpenCV processes images and ONNX models. Video reads use the separately shipped FFmpeg tools.
+    $OpenCvDirectory = Join-Path $OutputPath '_internal\cv2'
+    if (Test-Path -LiteralPath $OpenCvDirectory -PathType Container) {
+        Get-ChildItem -LiteralPath $OpenCvDirectory -File -Filter 'opencv_videoio_ffmpeg*_64.dll' |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    }
+    # Ship the getting-started guide in both languages: English sits at the default docs path, Chinese under docs/zh-CN.
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'docs/deploy/INSTALL_WINDOWS.md') -Destination (Join-Path $OutputPath 'Getting Started.md')
+    Copy-Item -LiteralPath (Join-Path $ProjectRoot 'docs/zh-CN/deploy/INSTALL_WINDOWS.md') -Destination (Join-Path $OutputPath '开始使用.md')
     Copy-Item -LiteralPath (Join-Path $ProjectRoot 'LICENSE') -Destination (Join-Path $OutputPath 'LICENSE.txt')
     Copy-Item -LiteralPath $CloudflaredSource -Destination (Join-Path $OutputPath 'cloudflared.exe') -Force
     $CloudflaredManifest | Add-Member -NotePropertyName packaged_sha256 -NotePropertyValue $CloudflaredHash -Force

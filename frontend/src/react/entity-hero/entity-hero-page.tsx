@@ -10,27 +10,46 @@
  * 都直接改节点，所以那几格用 `dangerouslySetInnerHTML`，React 不拥有里面的节点。 */
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Button as AriaButton } from 'react-aria-components';
 import { entityFaceImg, facePos } from '@peach/card-art';
 import { entityPath, esc, firstGrapheme, icon } from '@peach/legacy/core';
+import { pageOpens, writeShell } from '@peach/shell';
 import { textLang } from '../../core/text-lang';
-import { entityDisplayName, nameFallback, nameLanguage } from '../../core/entity-names';
+import { entityDisplayName, nameScript } from '../../core/entity-names';
 import { useEntityNames } from '../use-entity-names';
 
-import { Button } from '@/components/base/buttons/button';
+import { Button, ButtonLink } from '@/components/base/buttons/button';
+import { javSubscriptionPath } from '../follow-manage/jav-subscription-path';
 
-import { AvatarPicker } from '../avatar-picker/avatar-picker-page';
 import { Note } from '../components/note';
-import { FavoriteButton } from '../library-shortcuts/shortcut-controls';
+import { PendingWork } from '../components/pending-work';
+import { ProfileEditButton, FavoriteButton } from '../library-shortcuts/shortcut-controls';
+import { AvatarPicker } from '../avatar-picker/avatar-picker-page';
 import { busyProps } from '../settings/busy-props';
 import { FeedNewRow } from '../feed-new/feed-new-row';
+import { AddCatalogVideos, isMembershipKind } from '../index/catalog-membership';
 import { Glyph } from './glyph';
 import { FeedSwitch, MorePop } from './hero-pop';
-import { NamePicker } from './name-picker';
+import { ProfileEditor } from './profile-editor';
+import { visiblePortrait, type VisiblePortrait } from '../entity-page/entity-portrait';
 import {
-  COMPANY_ALIASES_SHOWN, agencyOf, companyFactRows, entityFeedTip, entryMarks, factRows, heroLinks, isCompany, isPeople, nameChoices, nameLine, shownTags,
+  COMPANY_ALIASES_SHOWN, agencyOf, companyFactRows, entityFeedTip, entryMarks, factRows, heroLinks, isCompany, nameLine, shownTags,
   type EntityHeroActions, type EntityHeroData, type EntityHeroHelpers, type EntityHeroProps,
   type HeroCostar, type HeroFollow, type LinkMark, type LinkView,
 } from './entity-hero';
+import { isPersonEntity } from '../../core/entity-links';
+import { codedText, serverLabels } from '../../core/server-text';
+import { interfaceLanguage, t } from '../../i18n';
+
+/** 译文里数字的占位记号：`{{num}}` 先代入它，再按它切开放进 `<b>`。 */
+const NUM_MARK = '\u0001';
+
+/** 数字加粗的计数：`text` 是用 `{ count, num: NUM_MARK }` 取好的译文，`{{num}}` 的位置换成 `<b>`；
+ *  单复数仍按 `count` 选，英文语序由译文决定。 */
+function BoldCount({ text, count }: { text: string; count: number }) {
+  const [before, after = ''] = text.split(NUM_MARK);
+  return <>{before}<b>{count.toLocaleString(interfaceLanguage)}</b>{after}</>;
+}
 
 /** 同台艺人圆框里那张图：实体图优先，退到代表作头像，按检出的人脸取景。 */
 function costarImg(person: HeroCostar): string {
@@ -40,15 +59,17 @@ function costarImg(person: HeroCostar): string {
   });
 }
 
-export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, actions, helpers }: EntityHeroProps) {
+export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, feedError, retryFeed, actions, helpers }: EntityHeroProps) {
   useEntityNames();
   const displayName = entityDisplayName(kind, entity.canonical_name, Number(entity.id));
-  const fallback = nameFallback(kind, entity.canonical_name, Number(entity.id));
-  const people = isPeople(kind);
+  const people = isPersonEntity(kind);
   const company = isCompany(kind);
+  const [editingProfile, setEditingProfile] = useState<{ portrait: VisiblePortrait | undefined } | null>(null);
+  const portraitHost = useRef<HTMLDivElement>(null);
   const facts = people ? factRows(entity.profile) : company ? companyFactRows(entity.company_profile) : [];
   const links = heroLinks(entity, kind);
   const marks = entryMarks(entity);
+  const findFeed = !entity.feed && entity.identity_categories?.includes('japanese_av');
   const costars = kind === 'agency' ? [] : (entity.related_performers || []);
   const linkRow = useRef<HTMLDivElement>(null);
   const costarRow = useRef<HTMLDivElement>(null);
@@ -59,34 +80,38 @@ export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, actions,
 
   return (
     <>
-      <section data-entity-card="" aria-label="资料">
+      <section data-entity-card="" aria-label={t('catalog:entityHero.profile')}>
         <div data-entity-profile={facts.length ? 'facts' : ''}>
-          <div data-entity-portrait-wrap="">
+          <div data-entity-portrait-wrap="" ref={portraitHost}>
             <Portrait kind={kind} name={displayName} helpers={helpers} people={people} company={company} />
-            {people && entity.id ? (
-              <span data-avatar-picker="">
-                <AvatarPicker kind={kind} entityId={Number(entity.id)} name={displayName || name}
-                  onPicked={actions.avatarPicked} />
-              </span>
-            ) : null}
+            {people && entity.id ? <span data-avatar-picker="">
+              <AvatarPicker kind={kind} entityId={Number(entity.id)} name={displayName || name} onPicked={actions.avatarPicked} />
+            </span> : null}
           </div>
           <div data-entity-identity="">
             <div data-entity-title="">
-              <h2 lang={textLang(displayName)} title={fallback || undefined}>{displayName}</h2>
-              {kind !== 'tag' ? <NamePicker current={entity.canonical_name} choices={nameChoices(entity, nameLanguage())}
-                onChoose={actions.chooseName} onAddAlias={actions.addAlias} /> : null}
+              <h2 lang={textLang(displayName)}>{displayName}</h2>
+              {entity.id ? <ProfileEditButton onClick={() => setEditingProfile({
+                portrait: visiblePortrait(portraitHost.current?.querySelector('[data-entity-portrait] img')),
+              })} /> : null}
               {entity.id ? <FavoriteButton item={{ entity_id: Number(entity.id), kind, name: entity.canonical_name || name, favorite: entity.favorite }} /> : null}
+              {entity.id && isMembershipKind(kind) ? <AddCatalogVideos kind={kind} target={{ id: Number(entity.id), name: displayName }}
+                onAdded={() => writeShell({ pageOpens: pageOpens + 1 })} /> : null}
             </div>
-            {fallback ? <span data-name-fallback="" data-copy-key={`performer-name-fallback.${nameLanguage()}`} className="text-caption-1-regular text-text-secondary">{fallback}</span> : null}
+            <PendingWork work={entity.pending_work} />
             <AliasLine kind={kind} entity={entity} actions={actions} />
+            {entity.metadata?.user_profile_description ? <p className="text-body-2-regular text-text-secondary whitespace-pre-wrap wrap-anywhere">
+              {entity.metadata.user_profile_description}
+            </p> : null}
             {entity.related_identities?.length ? (
               <div className="flex min-w-0 flex-wrap gap-2 text-caption-1-regular text-text-secondary">
                 {/* 账号名常是一长串无空格的英文，窄屏下得能在任意处折行。 */}
                 {entity.related_identities.map((identity) => {
-                  const text = `${identity.relation === 'same_person' ? '同一人' : '关联账号'}：${entityDisplayName(identity.kind, identity.canonical_name, identity.id)}`;
+                  const name = entityDisplayName(identity.kind, identity.canonical_name, identity.id);
+                  const text = identity.relation === 'same_person' ? t('catalog:entityHero.samePersonIdentity', { name }) : t('catalog:entityHero.linkedAccount', { name });
                   return (
-                    <button type="button" key={identity.id} title={text}
-                      className="min-w-0 max-w-full text-text-primary underline wrap-anywhere"
+                    <button type="button" key={identity.id} title={text} data-inline-action=""
+                      className="min-w-0 max-w-full cursor-pointer text-text-primary wrap-anywhere"
                       onClick={() => actions.openEntity(identity.kind, identity.canonical_name)}>
                       {text}
                     </button>
@@ -97,7 +122,7 @@ export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, actions,
             {links.length ? (
               <div ref={linkRow} data-entity-links="">{links.map((link, at) => <HeroLinkView key={at} link={link} />)}</div>
             ) : null}
-            {marks.length || entity.feed ? <EntryMarks entity={entity} actions={actions} helpers={helpers} /> : null}
+            {marks.length || entity.feed || findFeed ? <EntryMarks entity={entity} actions={actions} helpers={helpers} findFeed={findFeed} /> : null}
             {entity.follow?.held.length ? <HeldAuthors follow={entity.follow} displayName={displayName} actions={actions} /> : null}
           </div>
           {facts.length ? (
@@ -116,7 +141,7 @@ export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, actions,
           ) : null}
         </div>
         {costars.length ? (
-          <div data-entity-foot="" aria-label="同台艺人">
+          <div data-entity-foot="" aria-label={t('catalog:entityHero.costars')}>
             <div ref={costarRow} data-related-people="">
               {costars.map((person) => (
                 <button key={person.k} type="button" data-related-performer={person.k}
@@ -130,9 +155,11 @@ export function EntityHeroPage({ kind, name, entity, feedNew, feedHost, actions,
           </div>
         ) : null}
       </section>
+      {editingProfile ? <ProfileEditor kind={kind} entity={entity} portrait={helpers.portraitImg()} shownPortrait={editingProfile.portrait}
+        actions={actions} receipt={helpers.receipt} close={() => setEditingProfile(null)} /> : null}
       {/* 新作那一行摆在壳留好的 `section.feednew[data-feed-new]` 里，与首页那一行同一个组件。 */}
       {feedHost ? createPortal(<FeedNewRow feedNew={feedNew} host={feedHost} wire={helpers.wireFeedRow}
-        act={(feedId, action) => actions.feedAction(feedId, action)} />, feedHost) : null}
+        act={(feedId, action) => actions.feedAction(feedId, action)} error={feedError} retry={retryFeed} />, feedHost) : null}
     </>
   );
 }
@@ -168,26 +195,26 @@ function AliasLine({ kind, entity, actions }: { kind: string; entity: EntityHero
   const agencyNode = agency ? (agency.linked
     ? <a href={entityPath('agency', agency.name, agency.id)} data-agency={agency.name} onClick={go('agency', agency.name)}>{agency.name}</a>
     : agency.name) : null;
-  const count = <><b>{entity.asset_count.toLocaleString()}</b> 个视频</>;
+  const count = <BoldCount text={t('catalog:entityHero.videoCountBold', { count: entity.asset_count, num: NUM_MARK })} count={entity.asset_count} />;
   if (kind === 'performer' || kind === 'creator') {
-    const groups = entity.name_display?.groups[nameLanguage()] ?? entity.name_groups;
+    const groups = entity.name_display?.groups[nameScript()] ?? entity.name_groups;
     const line = nameLine(groups);
     return (
       <div data-entity-alias="meta">
         <IdentityMeta entity={entity} />
-        <span data-meta-item="" title="视频"><Glyph name="film" /><span>{count}</span></span>
+        <span data-meta-item="" title={t('catalog:shared.videos')}><Glyph name="film" /><span>{count}</span></span>
         {entity.follow?.key ? <FollowMeta follow={entity.follow} actions={actions} /> : null}
-        {agencyNode ? <span data-meta-item="" title="事务所"><Glyph name="briefcase" /><span>{agencyNode}</span></span> : null}
+        {agencyNode ? <span data-meta-item="" title={t('catalog:shared.agencies')}><Glyph name="briefcase" /><span>{agencyNode}</span></span> : null}
         {line ? (
           <div data-meta-item="names">
             <Glyph name="id-card" />
-            <span data-alias-names="" title="别名">{line.names.map((one, at) => <span key={at} lang={textLang(one)}>{one}</span>)}</span>
+            <span data-alias-names="" title={t('catalog:entityHero.aliases')}>{line.names.map((one, at) => <span key={at} lang={textLang(one)}>{one}</span>)}</span>
             {line.rest > 0 ? (
-              <MorePop id="entityAliasPop" hook="alias" rest={line.rest} label={`另外 ${line.rest.toLocaleString()} 个别名`}
-                heading={`${line.total.toLocaleString()} 个别名`}>
+              <MorePop id="entityAliasPop" hook="alias" rest={line.rest} label={t('catalog:entityHero.moreAliases', { count: line.rest })}
+                heading={t('catalog:entityHero.aliasCount', { count: line.total })}>
                 <dl>
                   {(groups?.groups || []).map((group, at) => (
-                    <NameGroup key={at} label={group.label} names={group.names} />
+                    <NameGroup key={at} label={codedText(group, 'label')} names={group.names} />
                   ))}
                 </dl>
               </MorePop>
@@ -198,17 +225,25 @@ function AliasLine({ kind, entity, actions }: { kind: string; entity: EntityHero
     );
   }
   const aliases = entity.display_aliases || [];
-  /* 事务所页数的是人，不是片；片商页同理，旗下有几个 label 是它自己的读数（ADR-0051）。 */
+  /* 事务所页数的是人，不是片；片商页同理，旗下有几个 label 是它自己的读数（ADR-0051）。
+     有名册时计数可点，把这一页切到名册视图。 */
+  const rosterCount = (count: number, bold: string, show: string) => {
+    const text = <BoldCount text={t(bold, { count, num: NUM_MARK })} count={count} />;
+    return <> · {actions.openRoster
+      ? <AriaButton data-hero-roster="" aria-label={t(show, { count })} onPress={actions.openRoster}>{text}</AriaButton>
+      : text}</>;
+  };
   const members = kind === 'agency'
-    ? <> · <b>{(entity.member_count || 0).toLocaleString()}</b> 位艺人</>
-    : (entity.labels || []).length ? <> · <b>{entity.labels!.length.toLocaleString()}</b> 个厂牌</> : null;
+    ? rosterCount(entity.member_count || 0, 'catalog:entityHero.performerCountBold', 'catalog:entityHero.showPerformers')
+    : (entity.labels || []).length
+      ? rosterCount(entity.labels!.length, 'catalog:entityHero.labelCountBold', 'catalog:entityHero.showLabels') : null;
   const maker = entity.maker;
   return (
     <div data-entity-alias="meta">
       {kind === 'creator' ? <IdentityMeta entity={entity} /> : null}
-      <span data-meta-item="" title="视频"><Glyph name="film" /><span>{count}{members}</span></span>
-      {agencyNode ? <span data-meta-item="" title="事务所"><Glyph name="briefcase" /><span>{agencyNode}</span></span> : null}
-      {maker ? <span data-meta-item="" title="片商"><Glyph name="clapperboard" /><a href={entityPath('studio', maker.name, maker.id)} data-studio-link={maker.name}
+      <span data-meta-item="" title={t('catalog:shared.videos')}><Glyph name="film" /><span>{count}{members}</span></span>
+      {agencyNode ? <span data-meta-item="" title={t('catalog:shared.agencies')}><Glyph name="briefcase" /><span>{agencyNode}</span></span> : null}
+      {maker ? <span data-meta-item="" title={t('catalog:entityHero.studio')}><Glyph name="clapperboard" /><a href={entityPath('studio', maker.name, maker.id)} data-studio-link={maker.name}
         onClick={go('studio', maker.name)}>{maker.name}</a></span> : null}
       {aliases.length ? <CompanyAliases aliases={aliases} /> : null}
     </div>
@@ -222,10 +257,10 @@ function CompanyAliases({ aliases }: { aliases: string[] }) {
   return (
     <div data-meta-item="names" data-company-names="">
       <Glyph name="id-card" />
-      <span data-alias-names="" title="别名">{shown.map((name, at) => <span key={at}>{name}</span>)}</span>
+      <span data-alias-names="" title={t('catalog:entityHero.aliases')}>{shown.map((name, at) => <span key={at}>{name}</span>)}</span>
       {rest ? (
-        <MorePop id="entityAliasPop" hook="alias" rest={rest} label={`另外 ${rest.toLocaleString()} 个别名`}
-          heading={`${aliases.length.toLocaleString()} 个别名`}>
+        <MorePop id="entityAliasPop" hook="alias" rest={rest} label={t('catalog:entityHero.moreAliases', { count: rest })}
+          heading={t('catalog:entityHero.aliasCount', { count: aliases.length })}>
           <dl><NameGroup names={aliases.map((name) => ({ name }))} /></dl>
         </MorePop>
       ) : null}
@@ -238,10 +273,10 @@ function CompanyAliases({ aliases }: { aliases: string[] }) {
 function FollowMeta({ follow, actions }: { follow: HeroFollow; actions: EntityHeroActions }) {
   const from = follow.providers.join(' · ');
   return (
-    <span data-meta-item="" data-entity-follow="" title={from ? `关注 · ${from}` : '关注'}>
+    <span data-meta-item="" data-entity-follow="" title={from ? t('catalog:entityHero.followingFrom', { source: from }) : t('catalog:entityHero.following')}>
       <Glyph name="rss" />
       <a href="?media=online" onClick={(event) => { event.preventDefault(); actions.openFollowAuthor(follow.key) }}>
-        {follow.n.toLocaleString()} 项更新
+        {t('catalog:entityHero.updateCount', { count: follow.n })}
       </a>
     </span>
   );
@@ -267,11 +302,12 @@ function HeldAuthors({ follow, displayName, actions }: {
   return (
     <div data-entity-held="" className="flex flex-col gap-2">
       {follow.held.map((group) => (
-        <Note key={group.key} tone="info" title={`关注里有同名作者 ${group.name}`}
+        <Note key={group.key} tone="info" title={t('catalog:entityHero.sameNameAuthor', { name: group.name })}
           action={<Button size="small" {...busyProps(busy === group.key)}
-            onClick={() => { void confirm(group.key, group.name) }}>是同一个人</Button>}>
-          {[group.providers.join(' · '), `${group.n.toLocaleString()} 项更新`].filter(Boolean).join(' · ')}
-          。和 {displayName} 是同一个人吗？
+            onClick={() => { void confirm(group.key, group.name) }}>{t('catalog:entityHero.samePerson')}</Button>}>
+          {t('catalog:entityHero.samePersonAsk', {
+            details: [group.providers.join(' · '), t('catalog:entityHero.updateCount', { count: group.n })].filter(Boolean).join(' · '), name: displayName,
+          })}
         </Note>
       ))}
     </div>
@@ -283,7 +319,7 @@ function IdentityMeta({ entity }: { entity: EntityHeroData }) {
   if (!entity.identity_labels?.length) return null;
   return (
     <span data-meta-item="classification" data-identity-classification="">
-      <Glyph name="user-round" /><span>{entity.identity_labels.join(' · ')}</span>
+      <Glyph name="user-round" /><span>{serverLabels('identity.category', entity.identity_categories, entity.identity_labels).join(' · ')}</span>
     </span>
   );
 }
@@ -319,8 +355,8 @@ function FactTags({ tags }: { tags: string[] }) {
     <>
       {shown.map((tag) => <span key={tag} data-fact-tag="" title={tag}>{tag}</span>)}
       {rest ? (
-        <MorePop id="entityTagPop" hook="fact" rest={rest} label={`另外 ${rest.toLocaleString()} 个标签`}
-          heading={`${tags.length.toLocaleString()} 个标签`}>
+        <MorePop id="entityTagPop" hook="fact" rest={rest} label={t('catalog:entityHero.moreTags', { count: rest })}
+          heading={t('catalog:peopleIndex.tagCount', { count: tags.length })}>
           <div data-fact-tags="">{tags.map((tag) => <span key={tag} data-fact-tag="" title={tag}>{tag}</span>)}</div>
         </MorePop>
       ) : null}
@@ -358,13 +394,13 @@ function HeroLinkView({ link }: { link: LinkView }) {
       return (
         <span data-link="private" title={link.sources ? link.sources.join('\n') : link.label}>
           <LinkIcon mark={{ globe: true }} />
-          <span data-link-label="">{link.sources ? link.label : `来源 · ${link.label}`}</span>
+          <span data-link-label="">{link.sources ? link.label : t('catalog:entityHero.sourceLink', { site: link.label })}</span>
         </span>
       );
     default:
       return (
         <a data-link="url" href={link.url} target="_blank" rel="noopener noreferrer" title={link.title}>
-          <LinkIcon mark={link.mark} /><span data-link-label="">{link.text}</span>
+          <LinkIcon mark={link.mark} /><span data-link-label="" data-external-link-label="">{link.text}</span>
           <svg className="ui-externalmark" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-external-link" /></svg>
         </a>
       );
@@ -375,8 +411,8 @@ function HeroLinkView({ link }: { link: LinkView }) {
  *
  *  MISSAV 站上没有图形标识，它的标题就是排出来的字：Halant 500、`MISS` 跟页面墨色、`AV` 用
  *  它的粉。一位女优在 javdb 有两个演员页是常事，第二枚在标识后面缀服务端编好的序号。 */
-function EntryMarks({ entity, actions, helpers }: {
-  entity: EntityHeroData; actions: EntityHeroActions; helpers: EntityHeroHelpers;
+function EntryMarks({ entity, actions, helpers, findFeed }: {
+  entity: EntityHeroData; actions: EntityHeroActions; helpers: EntityHeroHelpers; findFeed?: boolean;
 }) {
   const [following, setFollowing] = useState(!!entity.feed?.following);
   const [busy, setBusy] = useState(false);
@@ -399,7 +435,7 @@ function EntryMarks({ entity, actions, helpers }: {
   };
   const toggle = async (on: boolean) => {
     if (!await write(on)) return;
-    helpers.receipt(on ? '已订阅新作' : '已取消订阅新作', { undo: async () => { await write(!on) } });
+    helpers.receipt(on ? t('catalog:entityHero.newReleasesOn') : t('catalog:entityHero.newReleasesOff'), { undo: async () => { await write(!on) } });
     if (on) actions.refreshFeedAfterCheck();
   };
   return (
@@ -412,6 +448,9 @@ function EntryMarks({ entity, actions, helpers }: {
       ))}
       {entity.feed ? <FeedSwitch following={following} busy={busy} onToggle={(on) => { void toggle(on) }}
         tip={entityFeedTip(following)} /> : null}
+      {findFeed ? <ButtonLink variant="secondary" size="small" href={javSubscriptionPath(entity.canonical_name)}>
+        {t('catalog:entityHero.subscribeNewReleases')}
+      </ButtonLink> : null}
     </div>
   );
 }

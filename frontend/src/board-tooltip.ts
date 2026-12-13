@@ -1,4 +1,5 @@
 import { scrollMovesAnchor } from '@peach/legacy/ui';
+import { closePopover, openPopover, popoverOpen } from './ui-kit/popover';
 
 const normalized = (value: string) => value.replace(/\s+/g, ' ').trim();
 
@@ -58,6 +59,8 @@ export function initBoardTooltip() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let enteringEditor = false;
+  const groupSelector = '[role="toolbar"],[data-toolbar-actions],[data-button-group],[data-wall-bar]';
+  let warmGroup: Element | null = null;
   const editableTip = () => tip.hasAttribute('data-copy-key') && Boolean(document.querySelector('[data-copy-bar]'));
   const editingTip = () => editableTip() && (enteringEditor
     || Boolean(tip.querySelector('[data-copy-inline],[contenteditable]'))
@@ -65,14 +68,16 @@ export function initBoardTooltip() {
   const place = (next: HTMLElement) => {
     const rect = anchorRect(next), box = tip.getBoundingClientRect();
     if (!rect) return;
+    const above = rect.top >= box.height + 16;
+    tip.dataset.side = above ? 'top' : 'bottom';
     tip.style.left = `${Math.max(8, Math.min(innerWidth - box.width - 8, rect.left + (rect.width - box.width) / 2))}px`;
-    tip.style.top = `${rect.top >= box.height + 16 ? rect.top - box.height - 8 : Math.min(innerHeight - box.height - 8, rect.bottom + 8)}px`;
+    tip.style.top = `${above ? rect.top - box.height - 8 : Math.min(innerHeight - box.height - 8, rect.bottom + 8)}px`;
   };
   const hide = () => {
     clearTimeout(exitTimer);
     if (editingTip()) return;
     clearTimeout(timer);
-    if (tip.matches(':popover-open')) tip.hidePopover(); tip.hidden = true;
+    closePopover(tip); tip.hidden = true;
     tip.removeAttribute('data-copy-key');
     if (target) {
       if (!target.hasAttribute('title')) target.title = title;
@@ -81,7 +86,7 @@ export function initBoardTooltip() {
     }
     target = null;
   };
-  const show = (node: EventTarget | null, delay: number) => {
+  const show = (node: EventTarget | null, delay: number, group: Element | null = null) => {
     if (editingTip()) return;
     if (!(node instanceof Element)) return;
     const next = node.closest<HTMLElement>('[title]');
@@ -97,24 +102,38 @@ export function initBoardTooltip() {
       const copyKey = next.getAttribute('data-tooltip-copy-key');
       if (copyKey) tip.setAttribute('data-copy-key', copyKey);
       else tip.removeAttribute('data-copy-key');
-      tip.style.pointerEvents = editableTip() ? 'auto' : '';
-      tip.hidden = false; tip.showPopover(); place(next);
+      tip.hidden = false; openPopover(tip); place(next);
+      warmGroup = group;
       next.setAttribute('aria-describedby', [described, tip.id].filter(Boolean).join(' '));
     }, delay);
   };
+  /* 指针没动、只是脚下的元素变了（提示收起、内容重排）时，浏览器按原坐标补发 pointerover／pointerout。
+     这不是用户把指针移到了别处：键盘刚聚焦的控件的提示不能被它收掉，也不能换成指针下那个元素的提示。
+     真正越过边界时浏览器先发边界事件再发带新坐标的 pointermove，记下的坐标还是上一处。 */
+  let resting: { x: number; y: number } | null = null;
+  const unmoved = (event: PointerEvent) => event.pointerType === 'mouse' && resting !== null
+    && event.clientX === resting.x && event.clientY === resting.y;
+  document.addEventListener('pointermove', event => {
+    if (event.pointerType === 'mouse') resting = { x: event.clientX, y: event.clientY };
+  }, true);
   document.addEventListener('pointerover', event => {
-    if (editableTip()) {
-      if (target?.contains(event.target as Node)) clearTimeout(exitTimer);
-      if (tip.contains(event.target as Node)) { clearTimeout(exitTimer); return; }
-    }
-    show(event.target, 400);
+    if (tip.contains(event.target as Node)) { clearTimeout(exitTimer); return; }
+    if (unmoved(event)) return;
+    if (target?.contains(event.target as Node)) clearTimeout(exitTimer);
+    const group = event.pointerType === 'mouse' && event.target instanceof Element ? event.target.closest(groupSelector) : null;
+    if (warmGroup !== group) warmGroup = null;
+    show(event.target, group && group === warmGroup ? 0 : 400, group);
   });
   document.addEventListener('pointerout', event => {
-    if (!target || target.contains(event.relatedTarget as Node | null)) return;
-    if (editableTip()) {
-      if (tip.contains(event.relatedTarget as Node | null) || editingTip()) return;
-      clearTimeout(exitTimer); exitTimer = setTimeout(hide, 250);
-    } else hide();
+    if (editingTip() || unmoved(event)) return;
+    if (warmGroup && !warmGroup.contains(event.relatedTarget as Node | null) && !tip.contains(event.relatedTarget as Node | null)) warmGroup = null;
+    if (!target) return;
+    const left = event.target as Node, entered = event.relatedTarget as Node | null;
+    if (!target.contains(left) && !tip.contains(left)) return;
+    if (target.contains(entered) || tip.contains(entered)) return;
+    if (!target.isConnected || tip.hidden) { hide(); return; }
+    clearTimeout(exitTimer);
+    exitTimer = setTimeout(hide, 250);
   });
   document.addEventListener('pointerdown', event => {
     if (!editableTip() || !tip.contains(event.target as Node)) return;
@@ -122,17 +141,17 @@ export function initBoardTooltip() {
     clearTimeout(exitTimer);
     setTimeout(() => { enteringEditor = false }, 0);
   }, true);
-  document.addEventListener('focusin', event => show(event.target, 0));
+  document.addEventListener('focusin', event => { warmGroup = null; show(event.target, 0) });
   document.addEventListener('focusout', event => {
     if (editableTip() && (tip.contains(event.relatedTarget as Node | null) || editingTip())) return;
     hide();
   });
-  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !editingTip()) hide() });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !editingTip()) { warmGroup = null; hide() } });
   document.addEventListener('scroll', event => {
     if (!target || !scrollMovesAnchor(event, target)) return;
     const rect = anchorRect(target);
     if (target.matches(':focus-visible') && rect && rect.bottom > 0 && rect.top < innerHeight) {
-      if (tip.matches(':popover-open')) place(target);
+      if (popoverOpen(tip)) place(target);
     } else hide();
   }, true);
   window.addEventListener('resize', hide);

@@ -24,6 +24,12 @@ export interface StageFollowRequest extends Omit<FollowDetailProps, 'actions'> {
 export interface StageJavRequest extends JavDetailProps { kind: 'jav'; id?: never; resume?: never }
 export type StageRequest = StageItemRequest | StageFollowRequest | StageJavRequest;
 
+export interface StageReturnPosition {
+  left: number;
+  top: number;
+  anchor: HTMLElement;
+}
+
 /** 开着的详情上会变的那几样：选择态与版式推给「接着看」那一排。 */
 export type StagePatch = Partial<Pick<ItemDetailProps, 'layout' | 'selectMode' | 'selected' | 'seekSeconds' | 'relatedLimit'>>;
 
@@ -32,7 +38,7 @@ export interface StageApi {
   mountWallPlayer(item: PlayerItem, frame: HTMLElement, signal: AbortSignal): Promise<(continuePlaying?: boolean) => void>;
   /** 打开一条详情：先画骨架、`showModal()`，取完数再换成内容。小窗放着的正是这一条时，内容
    *  画出来那一刻把同一个播放器搬回来。浮窗开着同一种详情时不重开，取完数原地换内容。 */
-  open(request: StageRequest): Promise<void>;
+  open(request: StageRequest, returnPosition?: StageReturnPosition | null): Promise<void>;
   update(patch: StagePatch): void;
   /** 退场动画；拆舞台之前等它演完。 */
   exit(): Promise<void>;
@@ -48,8 +54,8 @@ export interface StageApi {
   /** 该响应播放快捷键的 video：舞台开着取舞台里的，否则取小窗里的。 */
   activeVideo(): HTMLVideoElement | null;
   toggleTheater(): void;
-  /** i 键：详情里进小窗，小窗里展开回详情。 */
-  toggleMiniplayer(): void;
+  /** 控制条、右键菜单和 I 键按播放设置进入画中画。 */
+  togglePictureInPicture(): void;
   closeMiniplayer(): void;
   miniplayerActive(): boolean;
   miniplayerTakesCard(item: PlayerItem | null | undefined): boolean;

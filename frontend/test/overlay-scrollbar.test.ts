@@ -92,6 +92,24 @@ it('浮层轨道留在同一层级并补偿滚动位移，卸载后可以重新�
   expect(attachOverlayScrollbar(floating)).not.toBeNull();
 });
 
+it('同批滚动区在轨道插入前读取定位样式', () => {
+  const host=document.createElement('div');
+  const fixed=document.createElement('div'),normal=document.createElement('div');
+  fixed.style.position='fixed';
+  fixed.style.overflowY=normal.style.overflowY='auto';
+  host.append(fixed,normal);document.body.append(host);
+  const readStyle=globalThis.getComputedStyle.bind(globalThis);
+  const lateReads:Element[]=[];
+  vi.spyOn(globalThis,'getComputedStyle').mockImplementation((element,pseudo)=>{
+    if((element===normal||element===fixed)&&host.querySelector('.ovtrack'))lateReads.push(element);
+    return readStyle(element,pseudo);
+  });
+  wireOverlayScrollbars(host);
+  expect(fixed.querySelector(':scope > .ov-y')).not.toBeNull();
+  expect(host.querySelector(':scope > .ov-y')).not.toBeNull();
+  expect(lateReads).toEqual([]);
+});
+
 it('动态出现及样式启用的滚动区自动接管，销毁后不留下轨道', async () => {
   const host=document.createElement('div');document.body.append(host);
   const stop=observeScrollRegions(host);

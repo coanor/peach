@@ -39,6 +39,7 @@ afterEach(async () => {
 function shellActions(): ShellActions {
   return {
     openItem: vi.fn(), openEntity: vi.fn(), openTag: vi.fn(), openTasteSignal: vi.fn(), navigate: vi.fn(),
+    playSavedFilter: vi.fn(),
     openManage: vi.fn(), managePath: vi.fn(() => ''), openFollow: vi.fn(),
     receipt: vi.fn(), toast: vi.fn(), failure: vi.fn(), revealSource: vi.fn(async () => ''),
     reopenTutorial: vi.fn(async () => {}),
@@ -78,6 +79,11 @@ const tasks = (label = '追更检查') => ({
     parent_run_id: null, root_run_id: null, followup_key: '', followup_depth: 0,
   }],
 });
+const taskReplies = {
+  '/api/tasks': tasks(),
+  '/api/background-issues': { issues: [] },
+  '/api/downloads': { available: true, providers: [], tasks: [] },
+};
 const configuration = {
   editable: true, notice: '', revision: 'rev-1', media_dirs: ['D:\\Media'], port: 9123, facts: [],
   startup: { available: true, enabled: false, silent: true, message: '', desktop: false, desktop_message: '' },
@@ -123,7 +129,7 @@ it('挂上就打开：先报换页，骨架与冷启动那张同键不重画，�
   const order: string[] = [];
   const actions = shellActions();
   vi.mocked(actions.surfaceChanged).mockImplementation((kind, path) => { order.push(`${kind} ${path}`) });
-  const api = serve({ '/api/tasks': tasks(), '/api/downloads': { available: true, providers: [], tasks: [] } }, ['/api/tasks']);
+  const api = serve(taskReplies, ['/api/tasks']);
   api.fetched.mockImplementationOnce(((original) => (input: string, init?: RequestInit) => {
     order.push(`fetch ${input.split('?')[0]}`);
     return original(input, init);
@@ -141,7 +147,7 @@ it('挂上就打开：先报换页，骨架与冷启动那张同键不重画，�
 it('认领的写地址不重开，返回已访问地址重挂时使用缓存', async () => {
   const r = await load('/tasks');
   const { stats } = surface(r, '/tasks');
-  const api = serve({ '/api/tasks': tasks(), '/api/downloads': { available: true, providers: [], tasks: [] } });
+  const api = serve(taskReplies);
   await boot(r);
   await until(() => painted(stats) !== null, '第一次画上');
   const page = painted(stats);
@@ -160,7 +166,7 @@ it('认领的写地址不重开，返回已访问地址重挂时使用缓存', a
 it('详情压在上面时页面不拆也不重开，关掉详情回到这一页照旧', async () => {
   const r = await load('/tasks');
   const { stats } = surface(r, '/tasks');
-  const api = serve({ '/api/tasks': tasks(), '/api/downloads': { available: true, providers: [], tasks: [] } });
+  const api = serve(taskReplies);
   await boot(r);
   await until(() => painted(stats) !== null, '画上');
   const page = painted(stats);
@@ -176,7 +182,7 @@ it('详情压在上面时页面不拆也不重开，关掉详情回到这一页�
 it('后退落到压在这一页上的详情才挂上（中间去过别的页）时不开；关掉详情回来按地址打开一次', async () => {
   const r = await load('/tasks');
   const { stats } = surface(r, '/tasks');
-  const api = serve({ '/api/tasks': tasks(), '/api/downloads': { available: true, providers: [], tasks: [] } });
+  const api = serve(taskReplies);
   await boot(r);
   await until(() => painted(stats) !== null, '画上');
   const overlay = { backgroundLocation: { pathname: '/tasks', search: '' }, overlay: 'item' };
@@ -199,7 +205,7 @@ it('走开时保留管理区宿主供目标页面切换，提交阶段没有同�
   const errors = vi.spyOn(console, 'error');
   const r = await load('/tasks');
   const { stats } = surface(r, '/tasks');
-  serve({ '/api/tasks': tasks(), '/api/downloads': { available: true, providers: [], tasks: [] } });
+  serve(taskReplies);
   await boot(r);
   await until(() => painted(stats) !== null, '画上');
   await act(async () => { r.shellNavigate('/') });
@@ -258,6 +264,7 @@ it('旧直达地址 `/resource-sync` 改写成资源同步工具页，不加历�
   await until(() => location.pathname === '/data-cleanup/resource-sync', '改写到资源同步');
   await until(() => vi.mocked(actions.surfaceChanged).mock.calls.length > 0, '数据管理页打开');
   expect([location.hash, window.history.length - length]).toEqual(['', 0]);
+  expect(r.peachHistory.navigation.claimed).toBe(false);
   expect(vi.mocked(actions.surfaceChanged).mock.calls).toEqual([['management', '/data-cleanup/resource-sync']]);
 });
 
@@ -272,6 +279,20 @@ it('配置页带 `#libraryProcessing` 进来：画上之后改写到数据管理
   expect(vi.mocked(actions.surfaceChanged).mock.calls.map(([, path]) => path)).toEqual(['/settings/library', '/data-cleanup']);
   expect(stats.hidden).toBe(false);
 });
+
+for (const [tab, target] of [['wants', '/jav'], ['source', '/settings/subscriptions']] as const) {
+  it(`关注管理的旧 ${tab} 入口打开目标页面并替换历史条目`, async () => {
+    const r = await load(`/subscriptions?tab=${tab}`);
+    surface(r, '/subscriptions');
+    serve({ '/healthz': {}, '/api/configuration': configuration });
+    const length = window.history.length;
+    const { actions } = await boot(r);
+    await until(() => vi.mocked(actions.surfaceChanged).mock.calls.some(([, path]) => path === target), '目标正文打开');
+    expect(location.pathname).toBe(target);
+    expect(window.history.length).toBe(length);
+    expect(r.peachHistory.navigation.claimed).toBe(false);
+  });
+}
 
 it('诊断页的标题、管理区身份与换一批由路由元数据登记', async () => {
   const r = await load();

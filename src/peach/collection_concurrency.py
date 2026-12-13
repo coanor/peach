@@ -5,6 +5,8 @@ from queue import Empty, Queue
 import os
 import threading
 
+from .user_messages import UserInterruptedError
+
 _DISPATCH = ContextVar('collection_owner_dispatch', default=None)
 
 
@@ -12,7 +14,8 @@ def worker_count(configured=None):
     """未指定时使用当前进程可用的 CPU 逻辑核心数。"""
     if configured is not None:
         if type(configured) is not int or configured < 1:
-            raise ValueError('采集并发数须为大于 0 的整数，或选择自动')
+            from .user_messages import UserValueError
+            raise UserValueError('errors.collectionPolicy.concurrency')
         return configured
     return max(1, os.process_cpu_count() or os.cpu_count() or 1)
 
@@ -76,11 +79,19 @@ class CollectionPool:
         exhausted = False
         executor = ThreadPoolExecutor(max_workers=limit, thread_name_prefix='PeachMetadata')
         def execute(job):
+            from .task_control import CURRENT
+            control = CURRENT.get()
             token = _DISPATCH.set(self.call)
+            if control is not None:
+                control.usage.enter_thread()
             try:
                 return work(job)
             finally:
-                _DISPATCH.reset(token)
+                try:
+                    if control is not None:
+                        control.usage.leave_thread()
+                finally:
+                    _DISPATCH.reset(token)
         try:
             while futures or not exhausted:
                 while not exhausted and len(futures) < limit:
@@ -103,5 +114,5 @@ class CollectionPool:
             self._stop(error)
             raise
         finally:
-            self._stop(InterruptedError('采集任务已结束'))
+            self._stop(UserInterruptedError('errors.libraryProcessing.stopped'))
             executor.shutdown(wait=True, cancel_futures=True)

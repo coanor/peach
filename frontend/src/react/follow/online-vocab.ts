@@ -6,6 +6,7 @@
  *
  * 分页照 `/api/index` 的形状：`limit`／`offset` 翻页，响应带 `has_more`。 */
 import { apiGet } from '../../api';
+import type { FaceRef } from '../../card-art/markup';
 
 export const FOLLOW_AUTHORS_URL = '/api/follow/authors';
 export const FOLLOW_TAGS_URL = '/api/follow/tags';
@@ -17,12 +18,15 @@ export interface OnlineAuthor {
   key: string;
   n: number;
   entity_id: number | null;
+  author_entity?: (FaceRef & { name: string }) | null;
   held_by: string;
   /** 官方主页上的头像；取不到时是空串。 */
   avatar: string;
   /** 归档站的头像，主页那张失败时换它。 */
   avatar_fallback: string;
   providers: string[];
+  /** 最近一条的发布时间，来源没给就是入库时间。 */
+  latest?: string;
 }
 
 export interface OnlineAuthorsPage {
@@ -52,22 +56,24 @@ export interface OnlineTagsPage {
 export const onlineAuthorsKey = (q: string) => ['follow', 'authors', q] as const;
 export const onlineTagsKey = (q: string, type: string) => ['follow', 'tags', q, type] as const;
 
-export function onlineAuthorsUrl(q: string, limit: number, offset: number): string {
+export function onlineAuthorsUrl(q: string, limit: number, offset: number, sort?: string): string {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set('q', q);
+  if (sort) params.set('sort', sort);
   return `${FOLLOW_AUTHORS_URL}?${params}`;
 }
 
 /** `type` 为 `all` 时不带这一项：服务端缺省就是全部类型。 */
-export function onlineTagsUrl(q: string, type: string, limit: number, offset: number): string {
+export function onlineTagsUrl(q: string, type: string, limit: number, offset: number, sort?: string): string {
   const params = new URLSearchParams({ types: 'all', limit: String(limit), offset: String(offset) });
   if (type && type !== 'all') params.set('type', type);
   if (q) params.set('q', q);
+  if (sort) params.set('sort', sort);
   return `${FOLLOW_TAGS_URL}?${params}`;
 }
 
-export const fetchOnlineAuthors = (q: string, limit: number, offset: number, signal?: AbortSignal) =>
-  apiGet<OnlineAuthorsPage>(onlineAuthorsUrl(q, limit, offset), signal);
+export const fetchOnlineAuthors = (q: string, limit: number, offset: number, signal?: AbortSignal, sort?: string) =>
+  apiGet<OnlineAuthorsPage>(onlineAuthorsUrl(q, limit, offset, sort), signal);
 
-export const fetchOnlineTags = (q: string, type: string, limit: number, offset: number, signal?: AbortSignal) =>
-  apiGet<OnlineTagsPage>(onlineTagsUrl(q, type, limit, offset), signal);
+export const fetchOnlineTags = (q: string, type: string, limit: number, offset: number, signal?: AbortSignal, sort?: string) =>
+  apiGet<OnlineTagsPage>(onlineTagsUrl(q, type, limit, offset, sort), signal);

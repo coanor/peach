@@ -239,6 +239,19 @@ class AgencyLedgerTests(unittest.TestCase):
         self.assertEqual(page["asset_count"], 2)
         self.assertEqual(page["member_count"], 2)
 
+    def test_the_agency_member_count_is_the_roster_length(self):
+        """成员实体被删后留下的孤儿成员行不进名册，也不算进资料卡上的人数。"""
+        agency = self.con.execute(
+            "SELECT id FROM entity WHERE kind='agency' AND canonical_name='Capsule Agency'"
+        ).fetchone()[0]
+        self.con.execute(
+            "INSERT INTO entity_membership(member_id,agency_id,source,checked_at)"
+            " VALUES(404,?,'test',?)", (agency, STAMP))
+        self.con.commit()
+        page = self.page("agency", "Capsule Agency")
+        self.assertEqual(len(page["related_performers"]), 2)
+        self.assertEqual(page["member_count"], 2)
+
     def test_the_agency_profile_lists_its_roster_not_co_stars(self):
         names = [person["k"] for person in self.page("agency", "Capsule Agency")
                  ["related_performers"]]

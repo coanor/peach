@@ -8,11 +8,13 @@ import os
 import re
 import zipfile
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 
-from . import error_reporting
+from . import error_reporting, interface_text
+from .task_stages import stage as stage_fields
+from .user_messages import UserOSError
 
 LOG_NAMES = ("tray.log", "tray-lifecycle.log", "tray-setup.err.log", "tray-setup.out.log",
              "tray-http.err.log", "tray-http.out.log", "tray-https.err.log", "tray-https.out.log",
@@ -89,7 +91,8 @@ def _structured_json(stream):
             primary = ('job_id', 'run_id', 'status', 'stage', 'requested_stage', 'checked', 'total',
                        'issue_count', 'current_action', 'error', 'started_at', 'last_progress_at', 'completed_at')
             fields = sorted(value, key=lambda key: (key not in primary,
-                            isinstance(value[key], (dict, list)), key not in ('steps', 'issue_preview', 'notes')))
+                            isinstance(value[key], (dict, list)),
+                            key not in ('steps', 'issue_preview', 'notes', 'scan_checkpoints')))
             projected, omitted = {}, 0
             for key in fields:
                 for limit in (20, 10, 5, 1):
@@ -178,6 +181,77 @@ def _log_candidates(directory: Path, entries: list) -> list[Path]:
     return candidates + _recent(directory, 'errors-*.log', 8, entries) + _recent(directory, 'crash-*.log', 4, entries)
 
 
+def _log_tail(stream, size: int) -> str:
+    stream.seek(max(0, size - TAIL_BYTES))
+    text = stream.read(TAIL_BYTES).decode('utf-8', errors='replace')
+    return text.partition('\n')[2] if size > TAIL_BYTES else text
+
+
+def _feedback_error_site(frames) -> str:
+    """只保留最内层代码的文件名与行号。"""
+    if not isinstance(frames, list) or not frames or not isinstance(frames[-1], dict):
+        return ""
+    file, number = frames[-1].get("file"), frames[-1].get("line")
+    if (isinstance(file, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,47}\.py", file)
+            and type(number) is int and 0 < number < 100_000):
+        return f" · {file}:{number}"
+    return ""
+
+
+def feedback_error_summary(directory: Path) -> str | None:
+    """最近 30 分钟的错误与慢加载技术摘要。"""
+    from .diagnostic_context import performance_timing
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(minutes=30)
+    reports = []
+    timings = []
+    unavailable = []
+    for path in _recent(directory, 'errors-*.log', 4, unavailable):
+        try:
+            if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()) or not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                lines = _log_tail(stream, stream.seek(0, os.SEEK_END)).splitlines()
+        except OSError:
+            unavailable.append(path)
+            continue
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            stamp = entry.get("at")
+            stage = entry.get("stage")
+            if not isinstance(stamp, str) or not isinstance(stage, str) or not re.fullmatch(r"[a-zA-Z][\w.-]{0,35}", stage, re.ASCII):
+                continue
+            try:
+                at = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            if at.tzinfo is None or not since <= at <= now:
+                continue
+            if stage == 'browser-performance':
+                phase = entry.get('phase')
+                sample = performance_timing(phase, entry) if isinstance(phase, str) else None
+                if sample:
+                    pending = '+' if sample.get('pending') else ''
+                    timings.append((at, f"{at.astimezone(timezone.utc):%H:%M:%S} UTC · {phase} · "
+                                         f"{sample['elapsed_ms']:.0f}{pending} ms"))
+                continue
+            errors = entry.get("exception")
+            error = errors[0].get("type") if isinstance(errors, list) and errors and isinstance(errors[0], dict) else entry.get("level")
+            if not isinstance(error, str) or not re.fullmatch(r"(?:ERROR|CRITICAL|[a-zA-Z_]\w{0,47}(?:Error|Exception))", error, re.ASCII):
+                continue
+            location = _feedback_error_site(entry.get("frames"))
+            reports.append((at, f"{at.astimezone(timezone.utc):%H:%M:%S} UTC · {stage} · {error}{location}"))
+    if unavailable and not (reports or timings):
+        return None
+    return "\n".join(line for _, line in sorted(set(reports), reverse=True)[:3]
+                     + sorted(set(timings), reverse=True)[:3])
+
+
 def _archive_files(archive, directory, candidates, prefix, entries, *, structured=False):
     for path in dict.fromkeys(candidates):
         try:
@@ -193,12 +267,7 @@ def _archive_files(archive, directory, candidates, prefix, entries, *, structure
                     content, details = (_structured_jsonl(stream, size) if path.suffix == '.jsonl'
                                         else _structured_json(stream))
                 else:
-                    stream.seek(max(0, size - TAIL_BYTES))
-                    raw = stream.read(TAIL_BYTES)
-                    text = raw.decode('utf-8', errors='replace')
-                    if size > TAIL_BYTES:
-                        text = text.partition('\n')[2]
-                    content = redact_log(text)
+                    content = redact_log(_log_tail(stream, size))
                     details = {'status': 'included', 'truncated': size > TAIL_BYTES}
             name = path.relative_to(directory).as_posix()
             if not structured or content:
@@ -212,6 +281,9 @@ def _archive_files(archive, directory, candidates, prefix, entries, *, structure
 def _archive_state(archive, directory, entries):
     candidates = [directory / name for name in STATE_NAMES]
     candidates += _recent(directory, 'library-processing-*.issues.jsonl', 8, entries)
+    # 启动时接回的中断任务与更新暂停标记：恢复服务卡住时，看的就是这两处（quan he，11-08）。
+    candidates += _recent(directory, 'job-recovery/*.json', 32, entries)
+    candidates += _recent(directory, 'update-tasks/**/*.json', 16, entries)
     _archive_files(archive, directory, candidates, 'processing', entries, structured=True)
     migrations = _recent(directory, 'update-backups/*/migration.log', 2, entries)
     _archive_files(archive, directory, migrations, 'updates', entries)
@@ -239,15 +311,42 @@ def _archive_scraping(archive, config, entries, *, progress, cancelled, include_
                         with details.open(item) as source, archive.open('scraping/' + item.filename, 'w', force_zip64=True) as target:
                             while chunk := source.read(256 * 1024):
                                 if cancelled():
-                                    raise ExportCancelled('导出已取消')
+                                    raise ExportCancelled()
                                 target.write(chunk)
-                index['detail'] = '详细刮削记录已包含在 scraping/ 目录'
+                index['detail'] = 'Detailed scraping records are included under scraping/'
             else:
-                index['detail'] = '详细刮削记录超过自动合并上限，请按问题番号单独导出'
+                index['detail'] = 'Detailed scraping records exceed the automatic merge limit; export them separately by code'
     index['export'] = state
     archive.writestr('scraping/summary.json', json.dumps(error_reporting.scrub(index), ensure_ascii=False, indent=2))
     entries.append({'name': 'summary.json', 'section': 'scraping', 'status': 'included'})
     return state
+
+
+def _shared_report_fields(report):
+    """诊断包保留系统检查与近期样本，媒体挂载明细留在本机诊断页。"""
+    if not report:
+        return {}
+    checks = {key: {field: value.get(field) for field in ("status", "reason", "action")}
+              for key, value in report.get("checks", {}).items() if key != "media_mounts"}
+    detail_fields = {'database': ('state',), 'schema': ('schema', 'version', 'pending', 'mismatched', 'unknown_versions'),
+                     'security': ('exposed', 'protected'), 'port': ('port', 'state'), 'tasks': ('id', 'finished_at')}
+    for key, names in detail_fields.items():
+        if key in checks:
+            details = report['checks'][key].get('details', {})
+            checks[key]['details'] = {name: details[name] for name in names if name in details}
+    mounts = report.get('checks', {}).get('media_mounts', {}).get('details', {})
+    source_fields = ('source', 'status', 'reason', 'last_check_at', 'elapsed_s', 'last_success_at', 'cooldown_until')
+    facts = {
+        'checks': checks,
+        'mounts': {'state': mounts.get('state'), 'sources': [
+            {key: row.get(key) for key in ('state', 'online', 'message', 'checked_at')}
+            for row in mounts.get('sources', []) if isinstance(row, dict)]},
+        'sources': [{key: row.get(key) for key in source_fields}
+                    for row in report.get('sources', []) if isinstance(row, dict)],
+    }
+    if 'runtime_diagnostics' in report:
+        facts['runtime_diagnostics'] = report['runtime_diagnostics']
+    return facts
 
 
 def bundle_to(destination, *, report: dict | None = None, config=None, browser: dict | None = None,
@@ -281,38 +380,22 @@ def bundle_to(destination, *, report: dict | None = None, config=None, browser: 
             processing_directory, generated_directory = root / 'state', root / 'generated'
         except Exception:
             pass
-    if report:
-        # 报告分享仅保留系统检查，库清单、媒体挂载明细和来源原文留在本机页面。
-        facts["checks"] = {key: {field: value.get(field) for field in ("status", "reason", "action")}
-                           for key, value in report.get("checks", {}).items()
-                           if key not in ("media_mounts",)}
-        detail_fields = {'database': ('state',), 'schema': ('schema', 'version', 'pending', 'mismatched', 'unknown_versions'),
-                         'security': ('exposed', 'protected'), 'port': ('port', 'state'), 'tasks': ('id', 'finished_at')}
-        for key, names in detail_fields.items():
-            if key in facts['checks']:
-                details = report['checks'][key].get('details', {})
-                facts['checks'][key]['details'] = {name: details[name] for name in names if name in details}
-        mounts = report.get('checks', {}).get('media_mounts', {}).get('details', {})
-        facts['mounts'] = {'state': mounts.get('state'), 'sources': [
-            {key: row.get(key) for key in ('state', 'online', 'message', 'checked_at')}
-            for row in mounts.get('sources', []) if isinstance(row, dict)]}
-        source_fields = ('source', 'status', 'reason', 'last_check_at', 'elapsed_s',
-                         'last_success_at', 'cooldown_until')
-        facts['sources'] = [{key: row.get(key) for key in source_fields}
-                            for row in report.get('sources', []) if isinstance(row, dict)]
+    facts.update(_shared_report_fields(report))
     entries = []
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for index, directory in enumerate(dict.fromkeys(directories)):
             if cancelled():
                 from .scraping_diagnostics import ExportCancelled
-                raise ExportCancelled('导出已取消')
-            progress(stage='整理诊断日志', done=index, total=len(directories))
+                raise ExportCancelled()
+            progress(**stage_fields('diagnostics.collectLogs'), done=index, total=len(directories))
             try:
                 candidates = _log_candidates(directory, entries)
                 _archive_files(archive, directory, candidates, f'logs/{index}', entries)
             except OSError as error:
                 entries.append({'name': '<logs>', 'status': type(error).__name__})
         if processing_directory is not None:
+            from . import startup_diagnostics
+            facts["startup_diagnostics"] = startup_diagnostics.snapshot(processing_directory)
             try:
                 _archive_state(archive, processing_directory, entries)
             except OSError as error:
@@ -356,11 +439,12 @@ def save_bundle(destination: Path | None = None) -> Path:
             return target
         except OSError:
             continue
-    raise OSError("诊断报告无法写入数据目录或临时目录")
+    raise UserOSError("errors.supportBundle.notWritable")
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="保存本机脱敏诊断包，无需启动 Peach 服务")
+    parser = argparse.ArgumentParser(description=interface_text.text(
+        "server:labels.supportBundle.cliDescription", None, interface_text.local_language()))
     parser.add_argument("destination", nargs="?", type=Path)
     args = parser.parse_args(argv)
     print(save_bundle(args.destination))

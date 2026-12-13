@@ -20,6 +20,7 @@ import { detailPosterUrl, releaseHoverPreviews } from '@peach/card-art';
 import { fitSkeleton, revealTexts } from '@peach/legacy/ui';
 
 import { detailSkeletonBody } from '../../board-skeleton';
+import { revealCardCover, takeCardCover } from '../jav-detail/card-cover-entry';
 import { applyTheaterMode, closePlayerMenu, type PlayerResume } from '../../player';
 import { adoptToasts, overlayHost, topOverlay } from '../components/overlay-host';
 import { followItemKey, prefetchFollowDetail, type FollowDetailActions, type FollowDetailProps } from '../follow-detail/follow-detail';
@@ -31,7 +32,8 @@ import { queryClient } from '../query';
 import { JavDetailPage } from '../jav-detail/jav-detail-page';
 import { Miniplayer } from './miniplayer';
 import * as player from './stage-player';
-import type { StageApi, StageHost, StagePatch, StageRequest } from './stage-api';
+import type { StageApi, StageHost, StagePatch, StageRequest, StageReturnPosition } from './stage-api';
+import { t } from '../../i18n';
 
 type Phase = 'skeleton' | 'reveal' | 'content';
 
@@ -47,11 +49,12 @@ interface View {
   /* 骨架 → 淡出（骨架抬成 `[data-stage-fade]` 一层，内容同时清晰起来）→ 内容。取得比显示门槛快时跳过
      中间那一段：从未露面的骨架不该再演一次退场。 */
   phase: Phase;
+  cover?: string;
 }
 
 let host: StageHost | null = null;
 let view: View | null = null;
-let pageReturn: { left:number; top:number; anchor:HTMLElement } | null = null;
+let pageReturn: StageReturnPosition | null = null;
 const listeners = new Set<() => void>();
 let generation = 0;
 let controller: AbortController | null = null;
@@ -68,7 +71,7 @@ const stageDialog = (): HTMLDialogElement | null => {
 };
 
 function stageHost(): StageHost {
-  if (!host) throw new Error('舞台还没有接上宿主（configureStage）');
+  if (!host) throw new Error(t('catalog:stagePlayer.stageHostMissing'));
   return host;
 }
 
@@ -96,7 +99,7 @@ function StageTree({ view: current }: { view: View | null }) {
 }
 
 const DetailSkeleton = () => (
-  <div data-skeleton="detail" role="status" aria-label="正在读取作品详情" dangerouslySetInnerHTML={{ __html: detailSkeletonBody() }} />
+  <div data-skeleton="detail" role="status" aria-label={t('catalog:stagePlayer.loadingDetails')} dangerouslySetInnerHTML={{ __html: detailSkeletonBody() }} />
 );
 
 /* 点浮窗外面就退出。原生模态里「外面」还是这个 dialog 自己——遮罩归它，落在遮罩上的事件 target
@@ -138,13 +141,16 @@ function StageDialog({ view: current }: { view: View }) {
      自己按条目给 `Detail` 换键，队列取数留在外层不重来。 */
   const body = content.kind === 'item'
     ? <ItemDetailPage {...content.props} />
-    : content.kind === 'jav' ? <JavDetailPage key={content.props.code} {...content.props} />
+    : content.kind === 'jav' ? <JavDetailPage key={content.props.code} {...content.props} cardCover={current.cover} />
     : <FollowDetailPage key={content.props.id} {...content.props} />;
   return (
-    <dialog ref={ref} id="stage" data-stage="" data-stage-kind={content.kind} aria-label="作品详情"
+    <dialog ref={ref} id="stage" data-stage="" data-stage-kind={content.kind} data-cover-entry={current.cover ? '' : undefined} aria-label={t('catalog:stagePlayer.detailsLabel')}
       onKeyDown={(event) => {
         /* 里层弹层（标签搜索框、右键菜单）先处理 Escape 并 `preventDefault`，这一下就不再关浮窗。 */
         if (event.key !== 'Escape' || event.defaultPrevented) return;
+        /* React 事件按组件树冒泡：详情里开出、挂在 body 的模态框（编辑资料）按 Escape 也会冒到这里，
+           那一下归浏览器关那一层，舞台不接。 */
+        if (!event.currentTarget.contains(event.target as Node)) return;
         event.preventDefault();
         requestEscape();
       }}
@@ -200,7 +206,7 @@ function contentFor(request: StageRequest): Content {
       present: (item, queue) => {
         const performers = item.performers as string[] | undefined;
         player.setStageMeta({ kind: 'item', item, title: String(item.title || item.name || ''),
-          sub: String(performers?.[0] || item.creator || '未归属') });
+          sub: String(performers?.[0] || item.creator || t('catalog:shared.uncredited')) });
         toggleStageModes(settings().ambientMode, settings().theaterMode);
         queueMicrotask(() => { if (live()) base.present(item, queue) });
       },
@@ -252,7 +258,8 @@ function swappable(kind: StageRequest['kind']): HTMLDialogElement | null {
   return dialog;
 }
 
-async function open(request: StageRequest): Promise<void> {
+async function open(request: StageRequest, returnPosition?: StageReturnPosition | null): Promise<void> {
+  pageReturn ??= returnPosition ?? null;
   if (!pageReturn && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
     pageReturn = { left:window.scrollX, top:window.scrollY, anchor:document.activeElement };
   }
@@ -268,26 +275,30 @@ async function open(request: StageRequest): Promise<void> {
   else player.prepareStageFor(request.kind, request.id ?? Number.NaN);
   const content = contentFor(request);
   view = { generation: mine, request, content, phase: 'skeleton' };
-  const waiting = content.kind === 'item' ? prefetchItemDetail(content.props, abort.signal)
+  // 查询错误留在缓存，由详情呈现原因与重试。旧图快照可能晚于请求返回。
+  const waiting = (content.kind === 'item' ? prefetchItemDetail(content.props, abort.signal)
     : content.kind === 'jav' ? prefetchJavDetail(content.props, abort.signal)
-    : prefetchFollowDetail(content.props, abort.signal);
-  if (mine !== generation || view?.request !== request) { await waiting.catch(() => {}); return }
+    : prefetchFollowDetail(content.props, abort.signal)).catch(() => {});
+  if (mine !== generation || view?.request !== request) { await waiting; return }
   const cached = cachedContent(content);
-  view = { ...view, phase: cached ? 'content' : 'skeleton' };
-  paint();
+  const card = request.kind === 'jav' ? takeCardCover(request.code) : undefined;
+  const origin = cached ? card : undefined;
+  view = { ...view, phase: cached ? 'content' : 'skeleton', cover: origin?.src };
+  const show = () => {
+    if (mine !== generation || abort.signal.aborted) return;
+    paint();
+    const dialog = stageDialog();
+    if (!dialog) return;
+    if (!cached) fitSkeleton(dialog);
+    document.body.setAttribute('data-detail-open', '');
+    if (!dialog.open) dialog.showModal();
+    adoptToasts(dialog);
+  };
+  if (origin) await revealCardCover(origin.box, show);
+  else show();
   const dialog = stageDialog();
-  if (!dialog) { await waiting.catch(() => {}); return }
-  if (!cached) fitSkeleton(dialog);
-  document.body.setAttribute('data-detail-open', '');
-  if (!dialog.open) dialog.showModal();
-  adoptToasts(dialog);
-  try {
-    await waiting;
-  } catch {
-    // 中止就是用户已经走开。其余失败照画：原因和重试的节律都在详情自己手里。
-    if (abort.signal.aborted) return;
-  }
-  if (mine !== generation || !view) return;
+  await waiting;
+  if (!dialog || abort.signal.aborted || mine !== generation || !view) return;
   if (cached) return;
   /* 还没到显示门槛就已经取完：直接落内容，隐藏中的占位从未被人看见。 */
   const direct = !!dialog.querySelector('.skeleton-awaiting');
@@ -323,6 +334,11 @@ async function swap(request: StageRequest, dialog: HTMLDialogElement): Promise<v
   controller = abort;
   dismissArmed = false;
   const content = contentFor(request);
+  if (view && content.kind === 'jav' && !cachedContent(content)) {
+    view = { ...view, request, content, phase: 'skeleton', cover: undefined };
+    paint();
+    fitSkeleton(dialog);
+  }
   try {
     if (content.kind === 'item') await prefetchItemDetail(content.props, abort.signal);
     else if (content.kind === 'jav') await prefetchJavDetail(content.props, abort.signal);
@@ -335,7 +351,7 @@ async function swap(request: StageRequest, dialog: HTMLDialogElement): Promise<v
   else player.prepareStageFor(request.kind, request.id ?? Number.NaN);
   releaseHoverPreviews(dialog);
   closePlayerMenu();
-  view = { ...view, request, content, phase: 'content' };
+  view = { ...view, request, content, phase: 'content', cover: undefined };
   paint();
   /* 首次揭示还没走完就换了条：淡出那一层已经卸下，等不到它的 transitionend，模糊要当场摘掉。 */
   dialog.removeAttribute('data-stage-reveal');
@@ -429,7 +445,7 @@ const api: StageApi = {
   activeVideo: () => player.activeStageVideo(),
   mountWallPlayer: player.mountWallPlayer,
   toggleTheater: () => { if (view) applyTheaterMode(!stageHost().player.settings().theaterMode) },
-  toggleMiniplayer: () => player.toggleMiniplayer(),
+  togglePictureInPicture: () => player.togglePictureInPicture(),
   closeMiniplayer: () => player.closeMiniplayer(),
   miniplayerActive: () => player.miniplayerActive(),
   miniplayerTakesCard: (item) => player.miniplayerTakesCard(item),

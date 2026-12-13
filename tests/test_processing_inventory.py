@@ -1,4 +1,5 @@
 """首次目录的只读分批预检与请求生命周期。"""
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -13,6 +14,23 @@ from support.ledger import fresh_ledger
 
 
 class InventoryTests(unittest.TestCase):
+    def test_library_inventory_excludes_other_library_assets_and_roots(self):
+        from dataclasses import replace
+        from peach.media_libraries import libraries
+        from peach.library_processing_scope import scoped_config
+        config = replace(self.config, locations={'mounted': ('A:\\Cloud', 'B:\\Other')})
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            for location in ('A:\\Cloud', 'B:\\Other'):
+                connection.execute('INSERT INTO asset(location,path,name,medium) VALUES(?,?,?,?)',
+                                   ('mounted', location + '\\ABW-001.mp4', 'ABW-001.mp4', 'video'))
+        library_id = libraries(config)[0]['id']
+        selected = scoped_config(config, library_id)
+        result = preview(selected, self.db, 'collect', None, library_id=library_id)
+        self.assertEqual(result['workload']['video_files'], 1)
+        self.assertEqual(selected.locations, {'mounted': ('A:\\Cloud',)})
+        with self.assertRaisesRegex(ValueError, '媒体库'):
+            scoped_config(config, 'missing')
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -59,6 +77,20 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result['workload']['video_files'], 6)
         self.assertEqual(result['workload']['jav_files'], 4)
         self.assertEqual(result['workload']['jav_titles'], 4)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_inventory_groups_files_by_the_configured_code_and_keeps_registered_codes(self):
+        for name in ('ABC-123 指定 ABW-001.mp4', 'ABW-001-CD2.mkv'):
+            (self.media / name).touch()
+        with closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE profile SET settings_json=? WHERE id='local-default'",
+                               (json.dumps({'codePatterns': [r'指定 (?P<code>ABW-\d+)']}),))
+            connection.execute('INSERT INTO asset(location,path,name,medium,code) VALUES(?,?,?,?,?)',
+                               ('mounted', 'A:\\Cloud\\指定 ABW-001.mp4', '指定 ABW-001.mp4', 'video', 'ABP-002'))
+        before = self.db.read_bytes()
+        result = preview(self.config, self.db, 'all', None)
+        self.assertEqual(result['workload']['jav_files'], 3)
+        self.assertEqual(result['workload']['jav_titles'], 2)
         self.assertEqual(self.db.read_bytes(), before)
 
     def test_trailers_are_excluded_from_discovered_and_registered_workloads(self):
@@ -138,7 +170,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result['workload']['video_files'],2)
 
     def test_unreadable_directory_reports_incomplete_counts(self):
-        with patch('peach.scan.os.scandir', side_effect=PermissionError('拒绝访问')):
+        with patch('peach.scan.os.scandir', side_effect=PermissionError('Access is denied')):
             result = preview(self.config, self.db, 'all', None)
         self.assertTrue(result['inventory']['complete'])
         self.assertEqual(result['inventory']['errors'], 1)

@@ -24,14 +24,17 @@ it('回车按番号查询，选择候选只填表单', async () => {
   const choose = vi.fn();
   const fetch = vi.fn(async (_url: string) => ({ ok: true, json: async () => ({ state: 'ready', warnings: ['一处来源未响应'],
     error: '', items: [{ id: 'a', uri: 'magnet:?xt=urn:btih:' + 'a'.repeat(40), name: 'ABC-123 4K',
-      size: 1024 ** 3, seeders: 2, origins: ['测试源'], resolution: 2160, codec: 'HEVC' }] }) }));
+      size: 1024 ** 3, seeders: 2, origins: ['JavBus', 'sukebei'], resolution: 2160, codec: 'HEVC' }] }) }));
   vi.stubGlobal('fetch', fetch);
   const host = await mount(<ResourceSearch initialCode="ABC-123" choose={choose} />);
   await act(async () => field(host, '按番号查找资源')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
   await settle();
   expect(fetch.mock.calls[0]?.[0]).toContain('/api/resources/search?code=ABC-123&goal=quality');
   expect(host.textContent).toContain('一处来源未响应');
-  expect(host.textContent).toContain('测试源');
+  expect([...host.querySelectorAll('li img')].map(img => img.getAttribute('src')))
+    .toEqual(['/site-mark?source=javbus', '/site-mark?source=sukebei']);
+  expect(host.textContent).toContain('JavBus');
+  expect(host.textContent).toContain('sukebei');
   await click(buttonNamed('选用此资源', host));
   expect(choose).toHaveBeenCalledWith('magnet:?xt=urn:btih:' + 'a'.repeat(40), 'ABC-123');
   expect(fetch).toHaveBeenCalledTimes(1);
@@ -101,8 +104,12 @@ it('设置保存后清空 API key，移除需再保存才生效', async () => {
     enabled: true, api_key_set: true }] };
   const posts: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)));
-    return { ok: true, json: async () => initial };
+    if (init?.method !== 'POST') return { ok: true, json: async () => initial };
+    type EditorRow = typeof initial.indexers[number] & { api_key?: string };
+    const body = JSON.parse(String(init.body)) as { indexers: EditorRow[] };
+    posts.push(body);
+    const indexers = body.indexers.map(({ api_key, ...row }) => ({ ...row, api_key_set: Boolean(api_key || row.api_key_set) }));
+    return { ok: true, json: async () => ({ ...initial, indexers }) };
   }));
   const host = await mount(<QueryClientProvider client={queryClient}><IndexerSettings receipt={vi.fn()} /></QueryClientProvider>);
   // 等待期间骨架也带同一个分区标题，等的是表单本身。
@@ -119,6 +126,10 @@ it('设置保存后清空 API key，移除需再保存才生效', async () => {
   expect(posts[1]).toEqual({ indexers: [] });
   // 新添的一行默认启用：填完地址就能搜，不必再记得去勾一下。
   await click(buttonNamed('添加索引器', host));
+  await submit(section(host, '资源搜索'));
+  expect(posts).toHaveLength(2);
+  await type(named(host, '索引器 1 名称'), '新测试源');
+  await type(named(host, '索引器 1 Torznab 地址'), 'http://indexer.test/another/api');
   await submit(section(host, '资源搜索'));
   expect((posts[2] as { indexers: { enabled: boolean }[] }).indexers[0]?.enabled).toBe(true);
 });

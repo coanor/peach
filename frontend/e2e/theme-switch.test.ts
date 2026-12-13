@@ -23,7 +23,7 @@ describe('切换主题', () => {
       if (!await drawer.evaluate(node => node.classList.contains('open'))) await page.locator('#filterBtn').click();
       await settle(page);
       const positions = () => page.locator('.board-sidebar-foot').evaluate(root => {
-        const selectors = ['.board-theme-toggle', '#boardGlowBtn', '#settingsBtn'];
+        const selectors = ['[data-theme-toggle]', '#boardGlowBtn', '#settingsBtn'];
         return selectors.map(selector => {
           const r = root.querySelector(selector)!.getBoundingClientRect();
           return { x: r.left, y: r.top };
@@ -51,13 +51,13 @@ describe('切换主题', () => {
       await section.waitFor({ state: 'visible', timeout: 15_000 });
       await section.locator('button[aria-haspopup="listbox"]:not(:disabled)').waitFor({ state: 'visible', timeout: 15_000 });
       // 侧栏收起时滑块不显示，也就没有位移可看；桌面视口默认展开。
-      await page.locator('#drawer.open .board-theme-thumb').waitFor({ state: 'visible', timeout: 5_000 });
+      await page.locator('#drawer.open [data-theme-thumb]').waitFor({ state: 'visible', timeout: 5_000 });
       await settle(page);
 
       const result = await section.evaluate(async (host) => {
         const entry = '/dist/peach-app.js', ui = await import(entry);
         const root = document.documentElement;
-        const thumb = document.querySelector<HTMLElement>('.board-theme-thumb')!;
+        const thumb = document.querySelector<HTMLElement>('[data-theme-thumb]')!;
         const node = host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')!;
         const frame = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 150)));
         // 只结束过渡：动效开着时页面上还有无限循环的光晕动画，`finish()` 会对它们抛错。

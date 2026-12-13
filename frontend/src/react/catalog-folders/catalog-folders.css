@@ -14,11 +14,14 @@ body[data-folder-browse] #catalogFoldersTree .folder-tree-scroller{max-height:no
 [data-folder-header-host]{margin-bottom:20px}
 .folder-crumb-name{display:block;max-width:180px;overflow:hidden;text-overflow:ellipsis}
 .folder-tree-scroller{min-height:0;max-height:calc(100dvh - var(--topH) - 124px);overflow:auto;overscroll-behavior:contain;scroll-padding-block:4px}
+[data-folder-modal-tree] .folder-tree-scroller{max-height:none;overflow:visible}
+[data-assignment-folders] .folder-tree-scroller{max-height:min(248px,38dvh)}
 .folder-tree-frame>[data-overlay-track="y"]{translate:-8px 0;overflow:hidden}
 .folder-tree-frame>[data-overlay-track="y"] [data-overlay-thumb]{transition-property:width}
 .folder-drawer-trigger{display:none}
 .peach-react button[data-folder-mode-toggle]{width:var(--control-h-compact);height:var(--control-h-compact);padding:0;border:0;border-radius:var(--control-radius);background:transparent;box-shadow:none;color:color-mix(in srgb,var(--glass-text) 60%,transparent)}
 .peach-react button[data-folder-mode-toggle]:is(:hover,[aria-pressed="true"]){color:var(--glass-text)}
+.peach-react button[data-folder-mode-toggle]:not(:disabled,[aria-pressed="true"]):is(:hover,:focus-visible){background:var(--glass-control-hover);color:var(--glass-text)}
 .peach-react button[data-folder-mode-toggle][aria-pressed="true"]{background:linear-gradient(180deg,var(--glass-sheen),transparent 62%),var(--glass-pick-fill);box-shadow:inset 0 0 0 1px var(--glass-rim),var(--glass-pick-shadow)}
 .peach-react button[data-folder-mode-toggle] svg{fill:currentColor;stroke:none;width:16px;height:16px}
 @media(max-width:1100px){

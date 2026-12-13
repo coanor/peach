@@ -4,6 +4,7 @@
 import { esc } from '../core';
 
 import { attachOverlayScrollbar, detachOverlayScrollbar, pruneOverlayScrollbars, refreshOverlayScrollbars, releaseOverlayScrollbars } from './overlay-scrollbar';
+import { t } from '../i18n';
 
 const horizontalControls=new Map<Element,any>();
 let horizontalCleanup:MutationObserver|null|undefined;
@@ -71,13 +72,14 @@ function edgeBounce(el:HTMLElement){
 }
 /** 同一容器只绑定一次。指针在这一排上时滚轮只滚这一排，滚到头弹一下，不带着整页走。 */
 /** 会超宽的横向滚动层：两端按滚动位置渐隐，竖向滚轮转成横向，`drag` 为真时可拖。 */
-export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,elastic=true,dragIgnore=''}={}):any{
+export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,elastic=true,dragIgnore='',selectionScope=''}={}):any{
   if(!el)return;
   if(fade)el.dataset.scrollGesture='';
   const existing=horizontalControls.get(el);
   if(existing){existing.options.drag ||= drag;existing.options.fade ||= fade;existing.update();return existing}
-  const options={drag,fade,wheel,elastic,dragIgnore},abort=new AbortController(),bounce=edgeBounce(el);
-  let start:{x:number;left:number}|null=null,moved=0,heldUntil=0,target=0,kicked=false,glide=0,glideAt=0,pos=0,pending=0;
+  const options={drag,fade,wheel,elastic,dragIgnore,selectionScope},abort=new AbortController(),bounce=edgeBounce(el);
+  if(selectionScope)el.dataset.rectanglePan='';
+  let start:{x:number;left:number;origin:readonly [number,number]|undefined}|null=null,moved=0,heldUntil=0,target=0,kicked=false,glide=0,glideAt=0,pos=0,pending=0;
   /* 值没变就不写：自动滚动每一帧都触发一次 `scroll`，同值重写属性照样让样式重算一遍。 */
   const mark=(key:string,value:string)=>{if(el.dataset[key]!==value)el.dataset[key]=value};
   /* `overflow-x` 只在尺寸观察器回调里重新读：那一刻样式和布局刚算完，读它不触发重算。
@@ -131,19 +133,32 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   listen(el,'mousedown',event=>{
     moved=0;
     if(!options.drag||event.button!==0||el.scrollWidth-el.clientWidth<=1)return;
+    // 排序项拥有这段指针手势，按下时停止在途滚动，让重排时容器位置保持稳定。
+    if(event.target.closest?.('[data-navigation-order] > [data-tab]')){stopGlide();return}
     if(options.dragIgnore&&(event.shiftKey||event.ctrlKey||event.metaKey||event.altKey||event.target.closest?.(options.dragIgnore)))return;
-    event.stopPropagation();stopGlide();start={x:event.pageX,left:el.scrollLeft};moved=0;el.style.cursor='grabbing';
+    const awaitDirection=options.selectionScope&&!!event.target.closest?.(options.selectionScope);
+    event.stopPropagation();stopGlide();
+    start={x:event.pageX,left:el.scrollLeft,origin:awaitDirection?[event.clientX,event.clientY]:undefined};
+    if(!awaitDirection)document.documentElement.dataset.dragScrolling='';
   });
   listen(window,'mousemove',event=>{
     if(!start)return;
-    const dx=event.pageX-start.x,want=start.left-dx,max=el.scrollWidth-el.clientWidth;
+    if(start.origin){
+      const action=selectionDragAction(event.clientX-start.origin[0],event.clientY-start.origin[1]);
+      if(!action)return;
+      if(action==='select'){start=null;return}
+      start.origin=undefined;document.documentElement.dataset.dragScrolling='';
+    }
+    const dx=event.pageX-start.x;
+    const want=start.left-dx,max=el.scrollWidth-el.clientWidth;
     moved=Math.max(moved,Math.abs(dx));el.scrollLeft=want;
     if(options.elastic)bounce.drag(want<0?want:want>max?want-max:0);
     event.preventDefault();
   });
-  const endDrag=()=>{if(start&&options.elastic)bounce.release();start=null;el.style.cursor=''};
+  const endDrag=()=>{if(start&&options.elastic)bounce.release();if(start)delete document.documentElement.dataset.dragScrolling;start=null};
   listen(window,'mouseup',endDrag);
   listen(window,'blur',endDrag);
+  listen(el,'dragstart',event=>{if(start)event.preventDefault()});
   listen(el,'keydown',()=>{moved=0});
   listen(el,'click',event=>{if(moved>6){event.stopPropagation();event.preventDefault();moved=0}},{capture:true});
   /* 尺寸观察器第一次回调就在本帧布局之后，初次的渐隐标记也由它写：挂上的那一刻页面多半
@@ -154,16 +169,32 @@ export function wireHorizontalScroller(el:any,{drag=false,fade=true,wheel=true,e
   const contents=new MutationObserver(()=>{resize.disconnect();observe();scheduleUpdate()});
   contents.observe(el,{childList:true,characterData:true,subtree:true});observe();
   // 外面手动叫的重算（换了版式、改了内容）连 `overflow-x` 一起重读。
-  const control={options,update(){overflowX='';update()},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;resize.disconnect();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;el.style.cursor='';if(!horizontalControls.size){horizontalCleanup?.disconnect();horizontalCleanup=null}}};
+  const control={options,update(){overflowX='';update()},destroy(){abort.abort();stopGlide();cancelAnimationFrame(marking);marking=0;resize.disconnect();contents.disconnect();horizontalControls.delete(el);delete el.dataset.scrollGesture;delete el.dataset.rectanglePan;if(start)delete document.documentElement.dataset.dragScrolling;if(!horizontalControls.size){horizontalCleanup?.disconnect();horizontalCleanup=null}}};
   horizontalControls.set(el,control);
   if(!horizontalCleanup){horizontalCleanup=new MutationObserver(()=>{for(const [node,item] of horizontalControls)if(!node.isConnected)item.destroy()});horizontalCleanup.observe(document.body,{childList:true,subtree:true})}
   return control;
 }
 
-/** 表格使用横向拖动；滚轮维持浏览器行为，控件与列宽手柄独立处理指针。 */
+const TABLE_PAN_IGNORE='a,button,input,select,textarea,label,[role="button"],[role="checkbox"],[role="slider"],.react-aria-ColumnResizer,thead';
+
+export function canPanRectangle(target:Element,event:MouseEvent):boolean{
+  if(event.shiftKey||event.ctrlKey||event.metaKey||event.altKey)return false;
+  const viewport=target.closest<HTMLElement>('[data-rectangle-pan]');
+  const options=viewport&&horizontalControls.get(viewport)?.options;
+  return !!(viewport&&options?.drag&&target.closest(options.selectionScope)
+    &&(!options.dragIgnore||!target.closest(options.dragIgnore))&&viewport.scrollWidth-viewport.clientWidth>1);
+}
+
+/** 横向滚动区按起拖方向分配手势，横拖滚动，纵向或斜向拖动框选。 */
+export function selectionDragAction(dx:number,dy:number):'pan'|'select'|undefined{
+  if(Math.hypot(dx,dy)<5)return;
+  return Math.abs(dx)>=Math.abs(dy)*2?'pan':'select';
+}
+
+/** 表格使用横向拖动；滚轮维持浏览器行为，控件、列宽手柄与整行表头独立处理指针。 */
 export function wireTableScroller(el:HTMLElement|null):any{
-  return wireHorizontalScroller(el,{drag:true,fade:false,wheel:false,elastic:false,
-    dragIgnore:'a,button,input,select,textarea,label,[role="button"],[role="checkbox"],[role="slider"],.react-aria-ColumnResizer'});
+  return wireHorizontalScroller(el,{drag:true,fade:false,wheel:false,elastic:false,dragIgnore:TABLE_PAN_IGNORE,
+    selectionScope:'[data-rectangle-area] tbody'});
 }
 
 /* 一排横卡自己缓缓往前走，走到头停一下再往回走。一秒 24px 是看得出在动、又不催人读的
@@ -261,6 +292,13 @@ export function glideEase():{easing:string;duration:number}{
    都不碰 `width`：宽度是布局属性，逐帧改它等于让整份文档重新排版一遍，合成线程碰不
    到它，主线程一忙这块底板就跟着卡住。
    `from` 给 null 就只落位不动画：第一次出现的那块不该从别处飞进来。 */
+/* 关键帧里的单独 `translate`／`scale` 属性要 Chrome 104 起才认，更早的浏览器 `animate` 直接抛
+   TypeError。不认就不滑，底板直接落到新位置。 */
+let transformsSupported:boolean|undefined;
+function individualTransforms():boolean{
+  transformsSupported??=typeof CSS!=='undefined'&&CSS.supports('translate','1px')&&CSS.supports('scale','1');
+  return transformsSupported;
+}
 export function moveGlidePane(
   pane:HTMLElement,
   from:{x:number;y:number;w:number;h:number}|null,
@@ -272,7 +310,7 @@ export function moveGlidePane(
   pane.style.width=`${box.w}px`;pane.style.height=`${box.h}px`;
   const span=axis==='y'?'h':'w',head=axis==='y'?'y':'x';
   const settled=`${box.x}px ${box.y}px`;
-  if(from&&from[head]!==box[head]&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
+  if(from&&from[head]!==box[head]&&individualTransforms()&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
     const ease=glideEase();
     const moving=[pane.animate([{translate:axis==='y'?`${box.x}px ${from.y}px`:`${from.x}px ${box.y}px`},
       {translate:settled}],{duration:ease.duration,easing:ease.easing,fill:'none'})];
@@ -297,9 +335,17 @@ export function cancelGlide(pane:HTMLElement|null|undefined):void{
   glides.get(pane)?.forEach(a=>a.cancel());
   glides.delete(pane);
 }
+/** 底板正在滑：等这一段跑完再调 `then`（被撤掉就不调），返回 true。没在滑时返回 false，调用方当场处理。
+ *  给「原地重量」用：键被点中时所在那一排常会跟着平滑滚几帧，每帧都撤掉重摆的话，刚起跑的滑动当场就没了。 */
+export function afterGlide(pane:HTMLElement|null|undefined,then:()=>void):boolean{
+  const moving=pane?glides.get(pane):undefined;
+  if(!moving?.length||moving.every(a=>a.playState==='finished'))return false;
+  moving[0]!.finished.then(()=>{if(glides.get(pane!)===moving)then()},()=>{});
+  return true;
+}
 
 /** Geist Scroller: one-axis overflow with edge fades as the scroll affordance. */
-export function scrollerHtml(content:string,{className='',label='可滚动内容',overflow='y'}={}){
+export function scrollerHtml(content:string,{className='',label=t('shell:scroller.defaultLabel'),overflow='y'}={}){
   const axis=new Set(['x','y','both']).has(overflow)?overflow:'y';
   return `<div class="ui-geist-scroller${className?` ${esc(className)}`:''}" data-geist-scroller>
     <div class="ui-geist-scroller-overlay" aria-hidden="true"></div>
@@ -347,7 +393,7 @@ export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):voi
   const gesture=(el:HTMLElement)=>el.hasAttribute('data-horizontal-scroll')
     ||(horizontalControls.has(el)&&horizontalControls.get(el).options.fade!==false);
   // 样式读取与轨道挂载分两段，避免每插入一条轨道就重新计算后面所有节点的样式。
-  const candidates=nodes.flatMap<{el:HTMLElement;axes:readonly ('x'|'y')[]}>(el=>{
+  const candidates=nodes.flatMap<{el:HTMLElement;axes:readonly ('x'|'y')[];position?:string}>(el=>{
     if(!(el instanceof HTMLElement)||el===document.body||el===document.documentElement
       ||el.closest('.ovtrack,.ui-ov-edges'))return [];
     if(el.closest('[data-skeleton],[data-skeleton-tier]')){detachOverlayScrollbar(el);return []}
@@ -356,10 +402,10 @@ export function wireOverlayScrollbars(root:ParentNode=document,subtree=true):voi
     if(el.dataset.overlayScrollbar&&el.dataset.overlayAxes===axes.join(''))return [];
     const style=getComputedStyle(el);
     const vertical=/^(auto|scroll)$/.test(style.overflowY);
-    if(vertical||(!horizontalGesture&&/^(auto|scroll)$/.test(style.overflowX)))return [{el,axes}];
+    if(vertical||(!horizontalGesture&&/^(auto|scroll)$/.test(style.overflowX)))return [{el,axes,position:style.position}];
     return horizontalGesture&&el.dataset.overlayScrollbar?[{el,axes:[] as const}]:[];
   });
-  candidates.forEach(({el,axes})=>axes.length?attachOverlayScrollbar(el,{axes}):detachOverlayScrollbar(el));
+  candidates.forEach(({el,axes,position})=>axes.length?attachOverlayScrollbar(el,{axes,position}):detachOverlayScrollbar(el));
 }
 
 /** 按新增子树及样式变化增量接管滚动区；响应式布局改变时刷新整棵树。 */

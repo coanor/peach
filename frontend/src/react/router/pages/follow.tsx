@@ -53,7 +53,11 @@ async function openFollow(actions: ShellActions, live: () => boolean) {
   }
   await openManagedRoute('/follow', props, { container: stats, isCurrent: live,
     beforePlace: cached ? () => actions.surfaceChanged('follow', '/follow') : undefined });
-  if (live()) void pageNavigationReady(live, stats.querySelector('[data-filter-frame]'));
+  if (live()) {
+    const { selectMode, selected } = shell.props();
+    updateManagedRoute(stats, { selectMode, selected });
+    void pageNavigationReady(live, stats.querySelector('[data-filter-frame]'));
+  }
 }
 
 /* `#stats` 里画着、露着的是关注页。 */
@@ -88,10 +92,16 @@ function playlistsShown(stats: HTMLElement | null): stats is HTMLElement {
 async function openPlaylists(actions: ShellActions, live: () => boolean) {
   const stats = statsHost();
   if (!stats) return;
-  actions.surfaceChanged('playlists', '/playlists');
-  paintManagementPlaceholder(stats, managementSkeletonHtml('/playlists', { followLayout: '', followSort: '', followDir: '' }));
-  void pageNavigationReady(live, stats, { pending: true });
-  await openManagedRoute('/playlists', { revision: playlistsRevision }, { container: stats, isCurrent: live });
+  const claim = () => actions.surfaceChanged('playlists', '/playlists');
+  const restored = restoredPageState<boolean>('managed:/playlists');
+  if (!restored) {
+    claim();
+    paintManagementPlaceholder(stats, managementSkeletonHtml('/playlists', { followLayout: '', followSort: '', followDir: '' }));
+    void pageNavigationReady(live, stats, { pending: true });
+  }
+  await openManagedRoute('/playlists', { revision: playlistsRevision }, {
+    container: stats, isCurrent: live, beforePlace: restored ? claim : undefined,
+  });
   if (live()) void pageNavigationReady(live);
 }
 

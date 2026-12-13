@@ -3,7 +3,7 @@
 #
 # 唯一直接依赖是 amane 的一个 revision。升级是人做的事：改这里的 sha，跑
 # `uv lock --project tools/amane-bridge`，读上游 diff 确认站点解析器的字段语义没变，
-# 再同批更新 `docs/REUSE.md` 与 `src/peach/metadata_amane.py` 的复核记录。
+# 再同批更新 `src/peach/metadata_amane.py` 的复核记录。
 [project]
 name = "peach-amane-bridge"
 version = "0.1.0"
@@ -11,9 +11,12 @@ description = "Peach 调用 amane 刮削站点的薄桥子进程"
 requires-python = ">=3.14"
 license = "AGPL-3.0-or-later"
 dependencies = [
-  "amane @ git+https://github.com/sqzw-x/amane@fd9294fbe5b4aa88ce1df84d534f6816ad9460d5",
+  "amane @ git+https://github.com/sqzw-x/amane@b8cd4ff27a7a56c6c2ac88358a091d57b2f684d3",
 ]
 
 [tool.uv]
 # 桥不是一个包，只有一个脚本；uv 只管 venv 与锁。
 package = false
+# 上游从 v0.27 起把语义检索的模型运行时列为硬依赖，只有 `amane.semantic` 与 `amane.db.embeddings`
+# 导入它们；桥只走爬虫层与网络层，把它们排除在锁外。
+exclude-dependencies = ["numpy", "onnxruntime", "tokenizers", "pyobjc-framework-coreml"]

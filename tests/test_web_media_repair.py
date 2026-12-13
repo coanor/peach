@@ -7,6 +7,7 @@
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from peach import mp4repair
 
 from support.ledger import fresh_ledger
 from test_mp4repair import tail_mp4
+from test_organize import hung_mount
 
 SEP = chr(92)
 #: 顶层只有 `ftyp` 和写到文件末尾的 `mdat`：下载没写完、缺整个索引的那一类。
@@ -36,13 +38,13 @@ class _Store:
         self.resolver = SimpleNamespace(ffmpeg=lambda: SimpleNamespace(path=Path("ffmpeg")),
                                         ffprobe=lambda: SimpleNamespace(path=Path("ffprobe")))
 
-    def lookup(self, asset_id, source):
+    def lookup(self, asset_id, source, stat=None):
         return "头" if asset_id in self.existing else None
 
-    def has_invalid_sidecar(self, asset_id, source):
+    def has_invalid_sidecar(self, asset_id, source, stat=None):
         return False
 
-    def repair_now(self, asset_id, source):
+    def repair_now(self, asset_id, source, **_reading):
         self.repaired.append(asset_id)
         if asset_id in self.failing:
             return False
@@ -57,7 +59,7 @@ class _Transcodes:
         self.affected = set(affected)
         self.asked: list[str] = []
 
-    def decode_order_timestamps(self, source):
+    def decode_order_timestamps(self, source, stat=None):
         self.asked.append(Path(source).name)
         return Path(source).name in self.affected
 
@@ -103,7 +105,7 @@ class MediaRepairRunTests(unittest.TestCase):
             mock.patch.object(rm_repair.mp4recover, "untrunc_path", lambda root: Path("untrunc")),
             mock.patch.object(rm_repair.media_probe, "measure",
                               lambda ffprobe, asset_id, path: (95.0, 720, 406, "h264", 29.97, None,
-                                                               "短", "横屏", "低画质", asset_id)),
+                                                               "short", "landscape", "low", asset_id)),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -158,8 +160,9 @@ class MediaRepairRunTests(unittest.TestCase):
                 with self.contract.write_transaction() as connection:
                     connection.execute("UPDATE asset SET location=? WHERE id IN (1,2,3,6)", (location,))
                     connection.execute("UPDATE asset SET path=?,name=? WHERE id=6", (raw, source.name))
-                with mock.patch.object(rm_repair.mp4recover, 'recover', self.recover):
-                    self.assertTrue(rm_repair._recover(self.contract, 6, raw,
+                with mock.patch.object(rm_repair.mp4recover, 'recover', self.recover), \
+                        rm_repair.media_io.MountWorker() as worker:
+                    self.assertTrue(rm_repair._recover(self.contract, worker, 6, raw,
                         (Path('untrunc'), Path('ffmpeg'), Path('ffprobe'))))
                 self.assertEqual(source.read_bytes(), b'repaired')
 
@@ -210,7 +213,7 @@ class MediaRepairRunTests(unittest.TestCase):
     def test_a_file_no_reference_can_rebuild_is_not_tried_again(self):
         def hopeless(source, references, **kwargs):
             self.recovered.append((Path(source).name, []))
-            raise RepairUnavailable("没有一个参照切得出能解码的片子")
+            raise RepairUnavailable("errors.mp4recover.noDecodableReference")
 
         self.recover = hopeless
         first = self.run_once()
@@ -284,9 +287,32 @@ class MediaRepairRunTests(unittest.TestCase):
         self.assertEqual(self.store.repaired, [2])
         self.assertEqual((state['repaired'], state['failed']), (1, 0))
         saved = json.loads(path.read_text(encoding='utf-8'))
-        self.assertEqual(saved['version'], 2)
+        self.assertEqual(saved['version'], rm_repair.SCAN_CACHE_VERSION)
         self.assertEqual(saved['entries'][rm_repair._key(1, self.media / 'seldom.mp4')],
                          rm_repair.UNAVAILABLE)
+
+    def test_old_ctts_failure_is_checked_again_and_keeps_other_cached_results(self):
+        (self.media / 'favourite.mp4').write_bytes(tail_mp4())
+        entries = {rm_repair._key(asset_id, self.media / name): verdict
+                   for asset_id, name, verdict in (
+                       (1, 'seldom.mp4', rm_repair.UNAVAILABLE),
+                       (2, 'favourite.mp4', rm_repair.UNAVAILABLE),
+                       (3, 'fine.mp4', rm_repair.CLEAN),
+                       (6, 'cut.mp4', rm_repair.UNAVAILABLE))}
+        cache = rm_repair._cache_path(self.contract)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({'version': 2, 'entries': entries}), encoding='utf-8')
+
+        state = self.run_once()
+        self.run_once()
+
+        self.assertEqual(self.transcodes.asked, ['favourite.mp4'])
+        self.assertEqual(self.store.repaired, [2])
+        self.assertEqual((state['repaired'], state['failed']), (1, 0))
+        saved = rm_repair._load_cache(self.contract)
+        for asset_id, name in ((1, 'seldom.mp4'), (3, 'fine.mp4'), (6, 'cut.mp4')):
+            key = rm_repair._key(asset_id, self.media / name)
+            self.assertEqual(saved[key], entries[key])
 
     def test_a_current_failed_tail_layout_stays_cached(self):
         (self.media / 'favourite.mp4').write_bytes(tail_mp4())
@@ -318,7 +344,34 @@ class MediaRepairRunTests(unittest.TestCase):
         self.assertEqual(state['repaired'], 1)
         self.assertEqual(self.transcodes.asked, ['favourite.mp4'])
         self.assertEqual(self.store.repaired, [2])
-        self.assertEqual(self.contract.media_repair_job.snapshot()['survey_cache_version'], 2)
+        self.assertEqual(self.contract.media_repair_job.snapshot()['survey_cache_version'], rm_repair.SCAN_CACHE_VERSION)
+
+    def test_a_hung_stat_skips_only_that_file(self):
+        started = time.monotonic()
+        with hung_mount([self.media / 'favourite.mp4'], 'os.stat'):
+            state = self.run_once()
+        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(self.store.repaired, [1])
+        self.assertEqual((self.media / 'cut.mp4').read_bytes(), b'repaired')
+        self.assertEqual(state['status'], 'complete')
+
+    def test_a_hung_box_read_skips_only_that_file(self):
+        started = time.monotonic()
+        with hung_mount([self.media / 'cut.mp4'], 'builtins.open'):
+            state = self.run_once()
+        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual(self.recovered, [])
+        self.assertEqual(self.store.repaired, [2, 1])
+        self.assertEqual((state['status'], state['found']), ('complete', 2))
+
+    def test_a_hung_swap_fails_that_file_and_keeps_the_original_in_place(self):
+        started = time.monotonic()
+        with hung_mount([self.media / 'cut.mp4'], 'os.replace'):
+            state = self.run_once()
+        self.assertLess(time.monotonic() - started, 25)
+        self.assertEqual((state['status'], state['repaired'], state['failed']), ('complete', 2, 1))
+        self.assertEqual((self.media / 'cut.mp4').read_bytes(), CUT_SHORT)
+        self.assertFalse((self.media / '.cut.mp4.peach-original').exists())
 
     def test_a_changed_file_is_judged_again(self):
         """结论跟着文件的大小和改动时间走：换了内容，上一轮的结论就不作数。"""

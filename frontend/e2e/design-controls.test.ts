@@ -2,17 +2,74 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Browser } from 'playwright-core';
-import { expectBody, settle } from './harness.ts';
+import { expectBody, settle, visit } from './harness.ts';
 import { ITEM, openItemPage } from './item-fixture.ts';
 import {
   DESKTOP, MOBILE, tokenColor, openAccess, settledRun, openActivity, qualityGoal, openQualityGoals,
-  openScraping, openProcessing, openCatalog, openCatalogBars, openCatalogFixture, RUNNING_JOB, FAILED_JOB,
-  installDesignBrowser, openReview,
+  openScraping, openProcessing, openCatalog, openCatalogBars, openCatalogFixture, catalogVideo, RUNNING_JOB, FAILED_JOB,
+  installDesignBrowser, openReview, openJunkWith, junkItem,
 } from './design-fixture.ts';
 
 describe('设计决定：控件、状态与首页顶部', () => {
   let browser: Browser;
   installDesignBrowser((next) => { browser = next; });
+
+  it('客户端更新横幅的刷新和稍后按钮使用常规说明字阶', async () => {
+    const opened = await visit(browser, '/', DESKTOP, async page => {
+      await page.route('**/api/client-updates', route => route.fulfill({ json: {
+        runtime: { version: '99.0.0', build_id: 'updated' },
+        release: { state: 'current' },
+        update_job: { state: 'idle' },
+      } }));
+    });
+    try {
+      const banner = opened.page.locator('[data-client-update="refresh"]');
+      await banner.waitFor();
+      const labels = await banner.getByText(/^(刷新页面|稍后)$/).evaluateAll(nodes => nodes.map(node => {
+        const { fontSize, fontWeight, lineHeight } = getComputedStyle(node);
+        return [fontSize, fontWeight, lineHeight];
+      }));
+      assert.deepEqual(labels, [['12px', '400', '16px'], ['12px', '400', '16px']]);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('垃圾单项回收单击执行，全部回收在确认弹窗长按执行', { timeout: 60_000 }, async () => {
+    for (const viewport of [DESKTOP, MOBILE]) {
+      const opened = await openJunkWith(browser, [junkItem(1, 'video', 'promo.mp4'), junkItem(2, 'image', 'promo.jpg')], viewport);
+      try {
+        const { page, state } = opened;
+        const controls = page.locator('[data-junk-filters-frame]');
+        const shapes = await controls.locator('[data-select-all], [data-junk-dispose-all]').evaluateAll(elements =>
+          elements.map(element => ({ height: element.getBoundingClientRect().height, radius: getComputedStyle(element).borderRadius })));
+        assert.equal(shapes.length, 2);
+        assert.deepEqual(shapes, [{ height: 32, radius: '8px' }, { height: 32, radius: '8px' }]);
+        await page.locator('#grid [data-junk-action="dispose"]').first().click();
+        await page.waitForFunction(() => document.querySelectorAll('#grid [data-junk-card]').length === 1);
+        assert.deepEqual(state.batches, [{ ids: [1], operation: 'dispose', disposal_reason: 'junk' }]);
+
+        const disposed: unknown[] = [];
+        await page.route('**/api/ads/dispose-all', route => {
+          disposed.push(JSON.parse(route.request().postData() || '{}'));
+          state.items = [];
+          return route.fulfill({ json: { ok: true, changed: 1, ids: [2] } });
+        });
+        await page.locator('[data-junk-dispose-all]').click();
+        const confirm = page.locator('[data-confirm-modal] [data-hold-confirm]');
+        await confirm.waitFor();
+        await confirm.click();
+        assert.deepEqual(disposed, []);
+        await confirm.focus();
+        await page.keyboard.down('Space');
+        await page.waitForFunction(() => !document.querySelector('[data-confirm-modal] [data-hold-confirm]'));
+        await page.keyboard.up('Space');
+        assert.deepEqual(disposed, [{ kind: '', status: 'pending', expected: 1 }]);
+      } finally {
+        await opened.close();
+      }
+    }
+  });
 
   it('复核状态沿用首页玻璃控件尺寸，空分类保留选中玻璃与状态入口', { timeout: 60_000 }, async () => {
     for (const viewport of [DESKTOP, MOBILE]) {
@@ -45,10 +102,10 @@ describe('设计决定：控件、状态与首页顶部', () => {
         assert.equal(sameRow, !viewport.mobile, '足宽同排、窄屏换排');
         const divider = await filter.locator('[data-entity-sep]').evaluate(element => getComputedStyle(element).visibility);
         assert.equal(divider, viewport.mobile ? 'hidden' : 'visible');
-        await filter.getByRole('button', { name: /^已忽略/ }).click();
+        await filter.getByRole('radio', { name: /^已忽略/ }).click();
         await settle(opened.page);
         const geometry = await filter.evaluate(element => {
-          const button = element.querySelector('[data-entity-state][aria-pressed="true"]')!;
+          const button = element.querySelector('[data-entity-state][aria-checked="true"]')!;
           const pane = element.querySelector<HTMLElement>('[data-view-glide]')!;
           const active = button.getBoundingClientRect(), glass = pane.getBoundingClientRect();
           return { visible: !pane.hidden, delta: Math.abs(active.left - glass.left),
@@ -58,7 +115,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
         assert.equal(geometry.visible, true);
         assert.ok(geometry.delta < 1 && geometry.widthDelta < 1, JSON.stringify(geometry));
         assert.equal(geometry.overflow, false);
-        assert.equal(await filter.getByRole('button', { name: /^待处理/ }).count(), 1);
+        assert.equal(await filter.getByRole('radio', { name: /^待处理/ }).count(), 1);
       } finally {
         await opened.close();
       }
@@ -187,12 +244,16 @@ describe('设计决定：控件、状态与首页顶部', () => {
     ]);
     try {
       const danger = await tokenColor(opened.page, '.peach-react', '--color-border-error-default');
-      const border = (status: string) => opened.page.locator(`li[data-status="${status}"]`)
-        .evaluate((element) => getComputedStyle(element).borderTopColor);
-      assert.equal(await border('failed'), danger, '失败卡的框线不是 danger 色');
-      assert.notEqual(await border('succeeded'), danger, '没失败的卡也用了 danger 框线');
+      // 框线画成不占盒子的 outline：只比颜色会放过「有色无宽、根本没画出来」的线，宽度一起比。
+      const frame = (status: string) => opened.page.locator(`li[data-status="${status}"]`)
+        .evaluate((element) => {
+          const style = getComputedStyle(element);
+          return style.outlineStyle === 'none' ? '' : `${style.outlineWidth} ${style.outlineColor}`;
+        });
+      assert.equal(await frame('failed'), `1px ${danger}`, '失败卡的框线不是 danger 色');
+      assert.notEqual(await frame('succeeded'), `1px ${danger}`, '没失败的卡也用了 danger 框线');
       // 一屏十几行里逐行读红字比看一眼哪张卡的框是红的慢：原因那行留正文色。
-      const reason = await opened.page.locator('li[data-status="failed"] p').last()
+      const reason = await opened.page.locator('li[data-status="failed"] [data-task-error]')
         .evaluate((element) => getComputedStyle(element).color);
       assert.notEqual(reason, danger, '结束原因那行字被涂成了 danger 色');
       assert.deepEqual(opened.problems, []);
@@ -222,20 +283,22 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('高清版卡片的封面是 150px 宽的 16/10 方块，长标题从头显示、最多两行', { timeout: 60_000 }, async () => {
+  it('高清版卡片是探索卡那一副：封面铺满卡宽、16:9，长标题从头显示、最多两行', { timeout: 60_000 }, async () => {
     const long = '这是一个长到必须省略才放得下的文件名，用来盯住标题从头显示而番号不被截掉.mp4';
     const opened = await openQualityGoals(browser, [
       qualityGoal(1, long), qualityGoal(2, 'short.mp4'),
     ]);
     try {
-      const cover = opened.page.locator('li[data-goal-id="1"] button').first();
-      const box = await cover.evaluate((element) => ({
-        width: getComputedStyle(element).width,
-        ratio: getComputedStyle(element).aspectRatio,
-      }));
-      assert.equal(box.width, '150px');
-      assert.equal(box.ratio.replaceAll(' ', ''), '16/10');
-      const title = opened.page.locator('li[data-goal-id="1"] h3 button');
+      const card = opened.page.locator('[data-goal-id="1"]');
+      const box = await card.evaluate((element) => {
+        const pic = element.querySelector('[data-media-pic]')!;
+        return { card: element.getBoundingClientRect().width, cover: pic.getBoundingClientRect().width,
+          ratio: getComputedStyle(pic).aspectRatio };
+      });
+      assert.ok(Math.abs(box.cover - box.card) < 1, `封面没铺满卡宽：${JSON.stringify(box)}`);
+      const [w, h] = box.ratio.split('/').map(Number);
+      assert.ok(Math.abs(w! / h! - 16 / 9) < 0.001, `封面不是 16:9：${box.ratio}`);
+      const title = card.locator('[data-media-title]');
       await title.waitFor({ timeout: 5_000 });
       const shown = await title.evaluate((element) => ({
         clamp: getComputedStyle(element).webkitLineClamp,
@@ -273,7 +336,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('常驻任务面在运行时使用中性色，失败时使用状态红并跨页保留', { timeout: 60_000 }, async () => {
+  it('常驻任务面在运行时使用中性色，失败时铺状态红底、正文仍是正文色，并跨页保留', { timeout: 60_000 }, async () => {
     const running = await openProcessing(browser, '/', RUNNING_JOB);
     try {
       const banner = running.page.locator('#toasts [data-processing-dock][role="status"]');
@@ -307,7 +370,8 @@ describe('设计决定：控件、状态与首页顶部', () => {
           return [...context.getImageData(0, 0, 1, 1).data];
         };
         return { base: paint(style.backgroundColor), tint: style.backgroundImage,
-          line: paint(style.borderTopColor), ink: paint(style.color),
+          line: paint(style.borderTopColor), ink: style.color,
+          glyph: getComputedStyle(element.querySelector('svg')!).color,
           button: getComputedStyle(element.querySelector('button[aria-expanded]')!).backgroundColor,
           link: getComputedStyle(element.querySelector('a')!).color };
       });
@@ -322,11 +386,10 @@ describe('设计决定：控件、状态与首页顶部', () => {
         assert.equal(surface.tint, `linear-gradient(${errorTint}, ${errorTint})`);
         assert.equal(surface.button, await tokenColor(failed.page, '.peach-react', '--color-background-primary-default'));
         assert.equal(surface.link, await tokenColor(failed.page, '.peach-react', '--color-text-secondary'));
-        for (const at of [0, 1, 2]) {
-          assert.ok(Math.abs(surface.line[at]! - surface.ink[at]!) <= 2,
-            `横幅的线没跟着语气走：线 ${surface.line} 与字 ${surface.ink} 不是同一个色`);
-        }
-        assert.ok(surface.line[3]! < surface.ink[3]!, '状态分隔线比正文更淡');
+        // 同 Note：语气由底色和图标承担，正文仍是正文色，外框不再另描一道语气色。
+        assert.equal(surface.ink, await tokenColor(failed.page, '.peach-react', '--color-text-primary'));
+        assert.equal(surface.glyph, await tokenColor(failed.page, '.peach-react', '--color-text-error-primary'));
+        assert.equal(surface.line[3], 0, '失败卡的外框是透明的');
       }
       // 数据管理子页继续保留同一趟尚未处理的失败提示。
       await failed.page.goto(new URL('/junk-files', failed.page.url()).href, { waitUntil: 'load' });
@@ -340,7 +403,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('扫描卡的进度条走焦点环色，底槽是三级底，按下的那颗键转成忙态', { timeout: 60_000 }, async () => {
+  it('扫描卡的进度条是 Board UI ProgressBar（强调色填充、按钮边框色底槽），任务在跑时同步键标为不可用但仍可聚焦', { timeout: 60_000 }, async () => {
     const opened = await openProcessing(browser, '/data-cleanup', RUNNING_JOB);
     try {
       const card = opened.page.locator('section[aria-label="扫描与采集"]');
@@ -348,15 +411,17 @@ describe('设计决定：控件、状态与首页顶部', () => {
       const bar = card.locator('[role="progressbar"]');
       assert.equal(await bar.getAttribute('aria-valuenow'), '38');
       assert.equal(await bar.getAttribute('aria-valuemax'), '100');
-      const fill = (at: number) =>
-        bar.locator('rect').nth(at).evaluate((element) => getComputedStyle(element).fill);
-      assert.equal(await fill(0),
-        await tokenColor(opened.page, '.peach-react', '--color-background-tertiary-default'));
-      assert.equal(await fill(1),
-        await tokenColor(opened.page, '.peach-react', '--color-border-focus-ring'));
-      // 忙态不改 `disabled`：控件仍可聚焦，重复触发由页面自己挡。
+      const paint = await bar.evaluate((element) => {
+        const track = element.querySelector<HTMLElement>(':scope > div')!;
+        const fill = track.querySelector<HTMLElement>('span > span')!;
+        return { track: getComputedStyle(track).backgroundColor, fill: getComputedStyle(fill).backgroundColor };
+      });
+      assert.equal(paint.track, await tokenColor(opened.page, '.peach-react', '--color-border-button-default'));
+      assert.equal(paint.fill, await tokenColor(opened.page, '.peach-react', '--color-accent-500'));
+      // 已有任务在跑只标 `aria-disabled`、不改 `disabled`：控件仍可聚焦，点了由卡片说明为什么没开始。
       const scan = card.getByRole('button', { name: '同步新增文件', exact: true });
-      assert.equal(await scan.getAttribute('aria-busy'), 'true');
+      assert.equal(await scan.getAttribute('aria-disabled'), 'true');
+      assert.equal(await scan.getAttribute('aria-busy'), null);
       assert.equal(await scan.evaluate((element) => (element as HTMLButtonElement).disabled), false,
         '用原生 disabled 挡的话按钮连焦点都拿不到');
       const split = card.locator('[data-split-button]');
@@ -435,12 +500,12 @@ describe('设计决定：控件、状态与首页顶部', () => {
     try {
       const alert = opened.page.locator('#libraryProcessing [role="alert"]');
       await expectBody(opened.page, '/data-cleanup 处理失败提示', [alert], opened.problems);
-      await alert.locator('summary').click();
+      await alert.getByRole('button', { name: /^问题清单/ }).click();
       const list = alert.locator('ul');
       await list.waitFor({ state: 'visible', timeout: 5_000 });
       const geometry = await alert.evaluate((element) => {
         const note = element.getBoundingClientRect();
-        const button = element.querySelector('button')!.getBoundingClientRect();
+        const button = element.querySelector('[data-note-action]')!.getBoundingClientRect();
         const items = element.querySelector('ul')!;
         return {
           padding: parseFloat(getComputedStyle(element).paddingRight),
@@ -451,7 +516,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
         };
       });
       assert.ok(geometry.noteRight - geometry.buttonRight - geometry.padding < 1,
-        '重试键没有贴着提示的右内边，读起来就不是这条提示的主动作');
+        '重试与归档没有贴着提示的右内边，读起来就不是这条提示的动作');
       assert.ok(geometry.noteRight - geometry.listRight - geometry.padding < 1,
         '问题清单没有铺满提示的宽度');
       assert.equal(geometry.client, geometry.offset, '原生滚动条还占着清单右边一列');
@@ -468,7 +533,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
         };
         // `divide-y` 把线画在每条的下缘（末条除外），所以量的是第一条的下边。
         const first = element.querySelectorAll('li')[0]!;
-        const log = element.querySelector('details p')!;
+        const log = element.querySelector('[aria-label="查看文件位置"]')!.closest('.text-text-secondary')!.querySelector('p')!;
         return {
           divider: parseFloat(getComputedStyle(first).borderBottomWidth),
           dividerInk: paint(getComputedStyle(first).borderBottomColor),
@@ -486,30 +551,20 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('同一份问题日志只印一处，「7 天内不再问」与失败提示同一组留白', { timeout: 60_000 }, async () => {
+  it('一趟的问题收在同一块提示里，「7 天内不再问」、完整记录与导出都跟着它', { timeout: 60_000 }, async () => {
     const notes = { fetching_cover: 84, querying_metadata: 18 };
-    const button = '[aria-label="在资源管理器中显示"]';
+    const button = '[aria-label="查看文件位置"]';
     const reveal = `#libraryProcessing ${button}`;
     const failed = await openProcessing(browser, '/data-cleanup', { ...FAILED_JOB, notes });
     try {
       const alert = failed.page.locator('#libraryProcessing [role="alert"]');
       await expectBody(failed.page, '/data-cleanup 失败提示与不再问提示', [alert], failed.problems);
-      await alert.locator('summary').click();
-      await alert.locator('ul').waitFor({ state: 'visible', timeout: 5_000 });
-      assert.equal(await failed.page.locator(reveal).count(), 1, '完整记录在两块提示里各印了一遍');
-      assert.equal(await alert.locator(button).count(), 1, '完整记录该跟着问题清单');
-      const spacing = await failed.page.evaluate(() => {
-        const box = (element: Element) => {
-          const style = getComputedStyle(element);
-          return { top: style.paddingTop, bottom: style.paddingBottom, left: style.paddingLeft };
-        };
-        const alert = document.querySelector('#libraryProcessing [role="alert"]')!;
-        const note = [...document.querySelectorAll('#libraryProcessing [role="note"]')]
-          .find((element) => element.textContent!.includes('7 天内不再问'))!;
-        return { alert: box(alert), note: box(note) };
-      });
-      assert.equal(spacing.note.top, spacing.note.bottom, '不再问提示的上下留白不一样');
-      assert.deepEqual(spacing.note, spacing.alert, '不再问提示和失败提示的内边距对不上');
+      assert.ok((await alert.textContent())!.includes('7 天内不再问'), '「7 天内不再问」没有并进失败提示');
+      assert.equal(await failed.page.locator('#libraryProcessing [role="note"]').count(), 0,
+        '失败提示旁边还另挂着一块同类提示');
+      assert.equal(await failed.page.locator(reveal).count(), 1, '完整记录印了不止一处');
+      assert.equal(await alert.locator(button).count(), 1, '完整记录该跟着问题提示');
+      assert.equal(await alert.getByRole('button', { name: '导出完整问题清单' }).count(), 1, '导出没有跟着完整记录');
       assert.deepEqual(failed.problems, []);
     } finally {
       await failed.close();
@@ -574,8 +629,9 @@ describe('设计决定：控件、状态与首页顶部', () => {
   });
 
   it('数字首写静态、变值弹入；筛选读数原位淡入淡出并保留控件', { timeout: 60_000 }, async () => {
-    const opened = await openCatalogFixture(browser, (payload, url) => {
-      payload.total = url.searchParams.has('q') ? 34 : 12;
+    const results = Array.from({ length: 34 }, (_, index) => catalogVideo(91_100 + index));
+    const opened = await openCatalogFixture(browser, {
+      items: results.slice(0, 12), search: results,
     });
     try {
       await opened.page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -634,13 +690,11 @@ describe('设计决定：控件、状态与首页顶部', () => {
 
   it('五枚叠放头像浮于文字上展开，左缘与标题列不动', { timeout: 60_000 }, async () => {
     const names = Array.from({ length: 7 }, (_, index) => `演示演员 ${index + 1}`);
-    const opened = await openCatalogFixture(browser, (payload) => {
-      const item = payload.items[0];
-      if (!item) throw new Error('演示目录没有可替换的卡片');
-      item.creator = '';
-      item.performers = names;
-      item.performer_total = names.length;
-      item.performer_entities = names.map((name, index) => ({ id: 90_000 + index, name, has_image: false }));
+    const opened = await openCatalogFixture(browser, {
+      items: [catalogVideo(91_100, {
+        creator: '', performers: names, performer_total: names.length,
+        performer_entities: names.map((_, index) => ({ id: 90_000 + index, has_image: false })),
+      })],
     });
     try {
       await opened.page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -810,6 +864,46 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
+  it('搜索框空着且没聚焦时占位推荐词隔几秒换一句，聚焦、打字或组字就停', { timeout: 60_000 }, async () => {
+    const opened = await openCatalog(browser);
+    try {
+      await opened.page.emulateMedia({ reducedMotion: 'no-preference' });
+      const input = opened.page.locator('#q');
+      const ghost = opened.page.locator('.search > .placeholderroll');
+      // 推荐词池在页面空闲时取，取到就把第一句换上去；之后每隔几秒换一句。
+      await opened.page.waitForFunction(() => document.querySelector<HTMLInputElement>('#q')?.dataset.suggestion,
+        null, { timeout: 15_000 });
+      // 第一句换上去时也走一次换句动画，等它走完再记「换之前」的那一句。
+      await ghost.waitFor({ state: 'detached', timeout: 2_000 });
+      const before = await input.getAttribute('placeholder');
+      await ghost.waitFor({ timeout: 8_000 });
+      const after = await input.getAttribute('placeholder');
+      assert.notEqual(after, before, '换句时 placeholder 没有改成新的一句');
+      assert.equal(after, await input.getAttribute('data-suggestion'), '占位字与空回车要搜的词对不上');
+      assert.equal(await input.evaluate((element) => getComputedStyle(element, '::placeholder').opacity), '0',
+        '换句的那一层在场时框里自己的占位字没有收起');
+      await ghost.waitFor({ state: 'detached', timeout: 2_000 });
+      assert.equal(await input.evaluate((element) => element.classList.contains('placeholderrolling')), false,
+        '换完之后仍压着输入框的占位字');
+
+      await ghost.waitFor({ timeout: 8_000 });
+      await input.type('新');
+      assert.equal(await ghost.count(), 0, '开始打字后换句的那一层仍盖在输入框上');
+      // 聚焦时不换句：人正对着这一句，换掉了回车搜的就不是刚看见的词。
+      await input.fill('');
+      await opened.page.waitForTimeout(6_000);
+      assert.equal(await ghost.count(), 0, '聚焦在搜索框上时占位字仍在换句');
+      await input.blur();
+      await ghost.waitFor({ timeout: 8_000 });
+      await input.evaluate((element) => element.dispatchEvent(new CompositionEvent('compositionstart', {
+        bubbles: true, data: '候',
+      })));
+      assert.equal(await ghost.count(), 0, '输入法开始组字后换句的那一层仍盖着候选字');
+    } finally {
+      await opened.close();
+    }
+  });
+
   /* 搜索框住在粘性顶栏里，永远在视口上沿；可 `html` 的 `scroll-padding-top` 把那一条
      划成「被顶栏盖住」的区域，浏览器每敲一个字就把光标往下滚一次，页面一路往回退。
      点击走鼠标坐标：定位器的 click 会先替元素滚进视口，那一下不是页面自己的行为。 */
@@ -835,8 +929,9 @@ describe('设计决定：控件、状态与首页顶部', () => {
 
   it('首页版式默认小图，大图统一作品画面框，选择单独记住', { timeout: 60_000 }, async () => {
     /* 首张卡使用番号封面，第二张使用普通预览图。 */
-    const opened = await openCatalogFixture(browser, (payload) => {
-      Object.assign(payload.items[0], { is_jav: true, code: 'ABC-123', display_code: 'ABC-123', has_cover: true });
+    const opened = await openCatalogFixture(browser, {
+      items: [catalogVideo(91_100, { is_jav: true, code: 'ABC-123', display_code: 'ABC-123', has_cover: true }),
+        catalogVideo(91_101)],
     });
     const { page } = opened;
     const ratio = (index: number) => page.locator('#grid [data-media-grid] > [data-media-card][data-id]').nth(index).locator('[data-media-pic]')
@@ -861,31 +956,47 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('首页标签：没加上去是 --field-ring-hover 的虚线，加上去是玻璃上那圈实线，视图不画虚线；触屏上排 48、视图与标签取紧凑档', { timeout: 60_000 }, async () => {
-    /* 虚线只说「这条筛选可加、此刻没加」，取 Vercel 筛选令牌未生效那一档；四枚视图恒有一枚生效，不画。
-       圆角同卡片、详情与交集条那一颗（`--tag-radius`）。触屏控件共用 30px 高度。 */
-    const opened = await openCatalogBars(browser);
+  it('首页筛选与排序对齐，浮窗边界与选项各留间距', { timeout: 60_000 }, async () => {
+    const opened = await openCatalogBars(browser, DESKTOP, 24);
     try {
       const { page } = opened;
-      const scope = '[data-catalog-filter]';
-      const ring = await tokenColor(page, scope, '--field-ring-hover');
-      const low = await tokenColor(page, scope, '--glass-low');
-      const edge = (selector: string) => page.locator(`${scope} ${selector}`).first().evaluate((element) => {
-        const style = getComputedStyle(element);
-        const probe = document.createElement('div');
-        probe.style.borderRadius = 'var(--tag-radius)';
-        element.append(probe);
-        const radius = getComputedStyle(probe).borderTopLeftRadius;
-        probe.remove();
-        return { style: style.borderTopStyle, color: style.borderTopColor, radius: style.borderTopLeftRadius === radius };
+      const trigger = page.locator('[data-catalog-filter] [data-table-column-filter="home-tags"]');
+      const view = page.locator('[data-catalog-filter] a[data-catalog-view]').first();
+      assert.equal(await trigger.evaluate(el => getComputedStyle(el).fontWeight),
+        await view.evaluate(el => getComputedStyle(el).fontWeight));
+      const sort = page.locator('[data-catalog-filter] [data-entity-sort="new"]');
+      const toolbar = await sort.evaluate(el => {
+        const row = el.closest('[data-entity-sorts]')!;
+        const filters = [...row.querySelectorAll('[data-filter-field], [data-entity-sort]')];
+        const typography = filters.map(field => {
+          const { fontFamily, fontSize, fontWeight, lineHeight, height } = getComputedStyle(field);
+          return [fontFamily, fontSize, fontWeight, lineHeight, height].join('|');
+        });
+        const separator = row.querySelector(':scope > [data-entity-sep]');
+        return { fontVariants: new Set(typography).size, separators: row.querySelectorAll('[data-entity-sep]').length,
+          afterIcons: separator?.previousElementSibling?.hasAttribute('data-folder-mode-toggle'),
+          beforeText: separator?.nextElementSibling?.hasAttribute('data-filter-fields') };
       });
-      assert.deepEqual(await edge('[data-catalog-tag][aria-pressed="false"]'), { style: 'dashed', color: ring, radius: true },
-        '没加上去的标签不是 --field-ring-hover 的虚线，或圆角不是 --tag-radius');
-      assert.notEqual((await edge('[data-catalog-view]')).style, 'dashed', '视图恒有一枚生效，不画虚线');
-      await page.locator(`${scope} [data-catalog-tag][aria-pressed="false"]`).first().click();
-      await page.locator(`${scope} [data-catalog-tag][aria-pressed="true"]`).waitFor({ timeout: 5_000 });
-      assert.deepEqual(await edge('[data-catalog-tag][aria-pressed="true"]'), { style: 'solid', color: low, radius: true },
-        '加上去的标签那圈线不是玻璃上的 --glass-low');
+      assert.deepEqual(toolbar, { fontVariants: 1, separators: 1, afterIcons: true, beforeText: true });
+      await sort.click();
+      const sortMenu = page.locator('[data-sort-direction-menu]');
+      await page.locator('[data-placement]:has([data-sort-direction-menu]):not([data-entering])').waitFor();
+      const gaps = await sortMenu.evaluate(el => {
+        const menu = el.closest('[data-placement]')!.getBoundingClientRect();
+        const divider = el.querySelector('[data-sort-menu-divider]')!.getBoundingClientRect();
+        const firstOption = el.querySelector('[data-filter-option="asc"]')!.getBoundingClientRect();
+        const toolbar = document.querySelector('[data-catalog-filter] [data-filter-glass]')!.getBoundingClientRect();
+        return { toToolbar: menu.top - toolbar.bottom, toChoice: firstOption.top - divider.bottom };
+      });
+      assert.ok(gaps.toToolbar >= 1 && gaps.toChoice >= 4, JSON.stringify(gaps));
+      await page.keyboard.press('Escape');
+      await trigger.click();
+      const menu = page.getByRole('dialog', { name: '标签', exact: true });
+      const track = menu.locator('[data-overlay-track="y"]:visible');
+      await track.waitFor();
+      const inset = await menu.evaluate(el => el.getBoundingClientRect().right);
+      const box = await track.boundingBox();
+      assert.ok(box && Math.abs(inset - (box.x + box.width)) <= 5, JSON.stringify({ inset, box }));
     } finally {
       await opened.close();
     }
@@ -898,7 +1009,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
           return element ? Math.round(element.getBoundingClientRect().height) : null;
         };
         return { coarse: matchMedia('(pointer: coarse)').matches, row: height('[data-filter-row="top"]'),
-          view: height('[data-catalog-view]'), tag: height('[data-catalog-tag]'),
+          view: height('[data-catalog-view]'), tag: height('[data-table-column-filter="home-tags"]'),
           compact: parseFloat(getComputedStyle(document.querySelector('[data-catalog-filter]')!).getPropertyValue('--control-h-compact')) };
       });
       assert.equal(heights.compact, 32);
@@ -908,7 +1019,7 @@ describe('设计决定：控件、状态与首页顶部', () => {
     }
   });
 
-  it('首页换一批：头像、厂牌与标签原地藏起来只露一层微光，名字条收成 52px，四枚视图不盖', { timeout: 60_000 }, async () => {
+  it('首页换一批时头像和厂牌显示微光，视图和筛选入口保持可见', { timeout: 60_000 }, async () => {
     /* 框就是它们自己的框，零位移；`visibility:hidden` 的控件也不可聚焦。视图由 state 决定，这一趟不改它们。 */
     const opened = await openCatalogBars(browser);
     let release = () => {};
@@ -926,14 +1037,15 @@ describe('设计决定：控件、状态与首页顶部', () => {
           return { hidden: getComputedStyle(element).visibility, sheen: getComputedStyle(element, '::after').visibility,
             width: Math.round(element.getBoundingClientRect().width) };
         };
-        return { tag: read('[data-catalog-tag]'), ring: read('[data-tier-ring]'), name: read('[data-tier-name]'),
+        return { tag: read('[data-table-column-filter="home-tags"]'), ring: read('[data-tier-ring]'), name: read('[data-tier-name]'),
           studio: read('[data-tier-studio]'), view: read('[data-catalog-view]') };
       });
-      for (const key of ['tag', 'ring', 'name', 'studio'] as const) {
+      for (const key of ['ring', 'name', 'studio'] as const) {
         assert.equal(shown[key]?.hidden, 'hidden', `换一批时${key}没有藏起来：${JSON.stringify(shown[key])}`);
         assert.equal(shown[key]?.sheen, 'visible', `换一批时${key}上没有那层微光：${JSON.stringify(shown[key])}`);
       }
       assert.equal(shown.name?.width, 52, '名字条没有收成首屏骨架那一宽');
+      assert.equal(shown.tag?.hidden, 'visible');
       assert.equal(shown.view?.hidden, 'visible', '视图不随这一趟变，不该盖');
     } finally {
       release();

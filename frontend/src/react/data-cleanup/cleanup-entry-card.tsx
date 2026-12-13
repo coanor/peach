@@ -1,6 +1,6 @@
-import { cx } from '@/utils/cx';
 import { spriteGlyph, type Glyph } from '../components/sprite-glyph';
 import { CLEANUP_ENTRY } from './cleanup-entry';
+import { StatusLabel } from '../components/status-label';
 
 const Arrow = spriteGlyph('chevron-right');
 
@@ -19,7 +19,8 @@ export function CleanupEntryCard({ label, icon: Icon, summary, detail, state, at
     <span aria-hidden className={CLEANUP_ENTRY.icon}><Icon aria-hidden className="size-5" /></span>
     <span className={CLEANUP_ENTRY.body}>
       <span className={CLEANUP_ENTRY.title}>{label}</span>
-      <span className={cx(CLEANUP_ENTRY.summary, state === 'error' && 'text-text-error-primary')}>{summary}</span>
+      {state === 'error' ? <StatusLabel tone="error" className="self-start">{summary}</StatusLabel>
+        : <span className={CLEANUP_ENTRY.summary}>{summary}</span>}
       {detail ? <span className={CLEANUP_ENTRY.detail}>{detail}</span> : null}
     </span>
     <Arrow aria-hidden className={CLEANUP_ENTRY.arrow} />

@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from .follow_secrets import CredentialStore
 from .fsutil import atomic_write_text
+from .user_messages import UserOSError, UserValueError
 
 
 def values(root: Path) -> dict:
@@ -30,19 +31,25 @@ def values(root: Path) -> dict:
 def describe(root: Path) -> dict:
     saved = values(root)
     return {"mode": saved.get("mode", "environment"), "proxy_saved": bool(saved.get("proxy")),
+            "website_mode": saved.get("website_mode", "environment"),
             "needs_selection": bool(saved.get("conflict"))}
 
 
 def validate(root: Path, body: object) -> dict:
     """校验连接方式与地址；凭据只留在返回给保存流程的值中。"""
     if not isinstance(body, dict):
-        raise ValueError("请选择 Peach 代理的连接方式")
+        raise UserValueError("errors.peachProxy.modeRequired")
     mode = body.get("mode")
     if not isinstance(mode, str) or mode not in {"environment", "direct", "proxy"}:
-        raise ValueError("请选择 Peach 代理的连接方式")
-    address = body.get("proxy") or values(root).get("proxy", "")
+        raise UserValueError("errors.peachProxy.modeRequired")
+    saved = values(root)
+    website_mode = body.get("website_mode", saved.get("website_mode"))
+    if ("website_mode" in body or website_mode is not None) and (
+            not isinstance(website_mode, str) or website_mode not in {"environment", "direct", "peach"}):
+        raise UserValueError("errors.peachProxy.websiteModeRequired")
+    address = body.get("proxy") or saved.get("proxy", "")
     if not isinstance(address, str):
-        raise ValueError("代理地址必须是文字")
+        raise ValueError("proxy address must be a string")
     address = address.strip()
     if mode == "proxy":
         try:
@@ -52,8 +59,11 @@ def validate(root: Path, body: object) -> dict:
         except ValueError:
             valid = False
         if not valid or any(char.isspace() for char in address):
-            raise ValueError("请填写带端口的 HTTP 或 SOCKS 代理地址")
-    return {"mode": mode, "proxy": address if mode == "proxy" else ""}
+            raise UserValueError("errors.peachProxy.addressInvalid")
+    checked = {"mode": mode, "proxy": address if mode == "proxy" else ""}
+    if website_mode is not None:
+        checked["website_mode"] = website_mode
+    return checked
 
 
 def save(root: Path, body: dict) -> dict:
@@ -70,13 +80,28 @@ def secrets_root() -> Path:
 
 def client_options(root: Path | None = None) -> dict:
     root = secrets_root() if root is None else root
-    saved = values(root)
+    return _client_options(values(root))
+
+
+def _client_options(saved: dict) -> dict:
     if saved.get("conflict"):
-        raise ValueError("来源代理设置不同，请先在配置页选择 Peach 代理")
+        raise UserValueError("errors.peachProxy.conflict")
     mode = saved.get("mode", "environment")
     if mode == "proxy":
         return {"trust_env": False, "proxy": saved["proxy"]}
     return {"trust_env": mode == "environment"}
+
+
+def website_client_options(root: Path) -> dict:
+    saved = values(root)
+    mode = saved.get("website_mode", "environment")
+    return _client_options(saved) if mode == "peach" else {"trust_env": mode == "environment"}
+
+
+def website_client(*, root: Path, headers=None):
+    """Open a client for Peach's official website using its current proxy setting."""
+    import httpx
+    return httpx.Client(**website_client_options(root), headers=headers)
 
 
 def http_client(*, root: Path | None = None, **kwargs):
@@ -105,4 +130,4 @@ def read_url(url: str, *, timeout: float = 60, headers=None, max_bytes: int | No
             return response.read() if max_bytes is None else _bounded_body(response.iter_bytes(), max_bytes)
     except httpx.HTTPError as error:
         kind = f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else type(error).__name__
-        raise OSError(f"外部请求未取得（{kind}）") from error
+        raise UserOSError("errors.peachProxy.requestFailed", {"kind": kind}) from error

@@ -87,7 +87,7 @@ body:has([data-copy-bar]) [data-setup-window] { height: min(720px, calc(100dvh -
   .peach-react [data-setup-form-panel] { flex: 1; }
   .peach-react [data-setup-top] { padding: 20px 24px 0; }
   .peach-react [data-setup-step-scroll] { padding: 24px; }
-  .peach-react [data-setup-footer] { padding: 12px 24px max(20px, env(safe-area-inset-bottom)); }
+  .peach-react [data-setup-footer] { padding: 12px 24px max(20px, env(safe-area-inset-bottom), var(--feedback-toast-floor, 0px)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .peach-react [data-setup-step-content] > div:not([hidden]), .peach-react [data-setup-step-heading], .peach-react [data-setup-scene-art] { animation: none; }

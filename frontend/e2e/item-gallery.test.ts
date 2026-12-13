@@ -20,7 +20,9 @@ describe('馆藏 JAV 官方预览', () => {
         if (image === '1') await waiting;
         return route.fulfill({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="${image === '0' ? '#555' : '#aaa'}"/></svg>` });
       });
-      await page.goto(new URL(`/assets/${COVER_ONLY_ITEM.id}`, page.url()).href);
+      /* 缩略条里「预览 2」与大图同一个地址，也被上面挂起；缩略条在 load 之前渲染时 load 要等到
+         release，所以这里只等到 DOM 就绪，画廊由下一句等。 */
+      await page.goto(new URL(`/assets/${COVER_ONLY_ITEM.id}`, page.url()).href, { waitUntil: 'domcontentloaded' });
       const frame = page.locator('[data-item-gallery]');
       await frame.getByRole('button', { name: '预览 1', exact: true }).waitFor();
       await frame.getByRole('button', { name: '预览 1', exact: true }).click();
@@ -229,15 +231,17 @@ describe('馆藏 JAV 官方预览', () => {
           ? { code: COVER_ONLY_ITEM.code, state: 'partial', preview_count: 0, message: '来源暂不可用' }
           : { code: COVER_ONLY_ITEM.code, state: 'ready', preview_count: 1 } });
       });
-      await page.route('**/jav-image?*', route => route.fulfill({ status: 404, headers: { 'cache-control': 'no-store' } }));
+      await page.context().route(url => url.pathname === '/jav-image', route =>
+        route.fulfill({ status: 404, headers: { 'cache-control': 'no-store' } }));
       await page.goto(new URL(`/assets/${COVER_ONLY_ITEM.id}`, page.url()).href);
       const frame = page.locator('[data-item-gallery]');
       const retry = frame.getByRole('button', { name: '立即重试样图', exact: true });
       assert.equal(await retry.count(), 0);
       await frame.getByRole('button', { name: '查看图片', exact: true }).click();
-      await retry.waitFor();
-      assert.equal(await retry.getAttribute('title'), '来源暂不可用');
-      assert.ok(await page.locator('[data-stage-side-content]').isVisible());
+      const notice = frame.getByRole('note').filter({ hasText: '来源暂不可用' });
+      await notice.getByText('来源暂不可用', { exact: true }).waitFor();
+      assert.ok(await notice.getByRole('button', { name: '立即重试样图', exact: true }).isVisible());
+      assert.ok(await page.locator('[data-item-side] [data-stage-side-content]').isVisible());
       assert.ok(await frame.locator('.video-js').isHidden());
       await frame.getByRole('button', { name: '播放正片', exact: true }).click();
       assert.equal(await retry.count(), 0);
@@ -247,8 +251,10 @@ describe('馆藏 JAV 官方预览', () => {
         badge.textContent = '加载中…';
       });
       await frame.getByRole('button', { name: '查看图片', exact: true }).click();
+      const failedSample = page.waitForResponse(response => new URL(response.url()).pathname === '/jav-image');
       await retry.click();
       await frame.getByRole('button', { name: '预览 1', exact: true }).waitFor();
+      assert.equal((await failedSample).status(), 404);
       assert.equal(attempts, 2);
     } finally { await opened.close() }
   });

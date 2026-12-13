@@ -14,7 +14,7 @@ const followActions: FollowFeedActions = { route: vi.fn(), shuffle: vi.fn(), loa
   toggleSelection: vi.fn(), setImagesOnly: vi.fn(), setPhotoLayout: vi.fn(), canFlip: () => true, toast: vi.fn(),
   failure: vi.fn(), checkReport: vi.fn() };
 const helpers: EntityPageHelpers = { portraitImg: entityPortraitImg, wireDrag: vi.fn(), wireScroller: vi.fn(), wireFeedRow: vi.fn(),
-  feedRowHtml: () => '', receipt: vi.fn(), failure: vi.fn(), aliasForm: async () => {}, sourceToolsHtml: () => '',
+  feedRowHtml: () => '', receipt: vi.fn(), failure: vi.fn(), sourceToolsHtml: () => '',
   wireSourceTools: vi.fn(), comboItems: () => [], sortKeys: () => [] };
 const preference = { sort: 'rating', dir: 'asc' };
 
@@ -64,6 +64,12 @@ describe('实体与索引域控制', () => {
     expect(entry.read('performer', '甲', '?sort=short', preference).filters.sort).toBe('dur');
   });
 
+  it('删除资料后替换当前地址回到同类名册', () => {
+    const { controller, ports } = setup();
+    controller.actions('creator', '甲').openIndex();
+    expect(ports.route).toHaveBeenCalledWith('/creators', true);
+  });
+
   it('route 只推当前实体，POP 不写地址，props 使用当前种子与偏好', () => {
     const { controller, ports, live } = setup(), filters = emptyEntityFilters();
     expect(controller.route('creator', '甲', filters, { media: 'online', set: 0 }, { push: false })).toBe(true);
@@ -82,7 +88,7 @@ describe('实体与索引域控制', () => {
     const { controller, ports, context } = setup(), actions = controller.actions('creator', '甲');
     expect(controller.actions('creator', '甲')).toBe(actions);
     context({ kind: 'creator', name: '甲', filters: { ...emptyEntityFilters(), sort: 'rating', dir: 'desc', tag: 'two' } });
-    actions.setSort('rating');
+    actions.setSort('rating', 'asc');
     expect(ports.push).toHaveBeenLastCalledWith(expect.objectContaining({ filters: expect.objectContaining({ dir: 'asc', tag: 'two' }) }));
     expect(actions.reshuffleVideos()).toBe('31');
     expect(ports.push).toHaveBeenLastCalledWith(expect.objectContaining({ seed: '31' }));

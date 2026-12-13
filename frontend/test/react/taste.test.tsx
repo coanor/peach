@@ -5,6 +5,7 @@
  * `getComputedStyle` 断言；这里只看结构、文字与请求。Recharts 在这里量不到容器尺寸，
  * 整页挂上去时雷达与排行条的图形画不出来，从外层的名字与纯函数上验；雷达的刻度用例单挂
  * 这张图，拿掉 `ResizeObserver` 让它按初始尺寸画。 */
+import './upload-fixture';
 import { act } from 'react';
 import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -154,7 +155,7 @@ it('首屏读 prefetch 落进缓存的那一份，两套证据是页签不是并
   expect(tasteGets(fetcher)).toHaveLength(1);
   expect(tasteGets(fetcher)[0]?.[0]).toBe(`${TASTE_URL}?window=all`);
   expect([...host.querySelectorAll('[role=tab]')].map((tab) => tab.textContent).slice(0, 2))
-    .toEqual(['浏览器记录', 'Peach 观看与评价']);
+    .toEqual(['Peach 观看与评价', '浏览器记录']);
   expect(host.textContent).toContain('900');
   expect(host.textContent).not.toContain('个作品有内部行为证据');
 });
@@ -207,7 +208,7 @@ it('没有名次的榜给一句怎么补，不重复「暂无足够证据」', a
   await click([...host.querySelectorAll('[role=tab]')].find((tab) => tab.textContent === '创作者') ?? null);
   const panel = [...host.querySelectorAll('[role=tabpanel]')].at(-1)!;
   expect(panel.textContent).toContain('记录还不够');
-  expect(panel.textContent).toContain('在 Peach 里播放或评价作品后，这里会列出对应的创作者。');
+  expect(panel.textContent).toContain('在 Peach 中播放或评价作品后，可查看相关创作者。');
 });
 
 it('雷达半径按平方根刻度：最大的维度落在外圈，浮层读的仍是原始次数', async () => {
@@ -248,22 +249,25 @@ it('浏览器画像的雷达、排行与浏览活跃热力图都按这一份数�
   const { host } = await open();
   const portrait = host.querySelector('section[aria-label="浏览器画像"]')!;
   expect(portrait.querySelector('div[role=img]')?.getAttribute('aria-label'))
-    .toBe('主要口味维度：维度甲，维度乙，维度丙');
+    .toBe('主要口味维度：维度甲、维度乙、维度丙');
   expect(portrait.querySelector('section[aria-label="口味维度排名"]')).not.toBeNull();
   const heats = [...host.querySelectorAll('svg[role=img]')].map((heat) => heat.getAttribute('aria-label'));
   expect(heats).toEqual(expect.arrayContaining(['浏览活跃时间', '每日活跃']));
   expect(host.querySelector('rect[aria-label="周一 21:00，5 次访问"]')).not.toBeNull();
 });
 
-it('换分析范围时留住上一份：这一屏不退回等待态，只等新的数回来', async () => {
+it('换分析范围时统计区等新数：范围选择留在原位，上一范围的读数不冒充新结果', async () => {
   const { fetcher, host } = await open({ taste: [payload(), HOLD] });
   await choose(host.querySelector('[aria-haspopup="listbox"]'), '最近 7 天');
   await settle();
   expect(tasteGets(fetcher).map(([input]) => String(input)))
     .toEqual([`${TASTE_URL}?window=all`, `${TASTE_URL}?window=7d`]);
-  // 上一份仍在屏幕上：读数、页签和名次都还读得到，没有退回「读取失败」。
-  expect(host.textContent).toContain('900');
-  expect(rowNamed(host, '标签甲')).not.toBeNull();
+  // 页面没有整页退回骨架：范围选择还在，显示的是刚选的范围。
+  expect(host.querySelector('[aria-haspopup="listbox"]')?.textContent).toContain('最近 7 天');
+  // 统计区在等：上一范围的读数和名次已收起，换成骨架，也没有报「读取失败」。
+  expect(host.querySelector('[role=status][aria-busy=true]')).not.toBeNull();
+  expect(host.textContent).not.toContain('900');
+  expect(rowNamed(host, '标签甲')).toBeNull();
   expect(host.querySelector('[role=alert]')).toBeNull();
 });
 
@@ -277,6 +281,23 @@ it('后台重算时隔一会儿再问，算完换上新结果就停', async () =
   expect(host.textContent).not.toContain('正在更新口味分析');
   await tick(STALE_POLL_MS * 3);
   expect(tasteGets(fetcher)).toHaveLength(2);
+});
+
+it('一直读到旧的就把间隔拉长：2、4、8 秒，算完就停', async () => {
+  vi.useFakeTimers();
+  const stale = payload({ stale: true });
+  const { fetcher } = await open({ taste: [stale, stale, stale, payload()] });
+  expect(tasteGets(fetcher)).toHaveLength(1);
+  await tick(STALE_POLL_MS);
+  expect(tasteGets(fetcher)).toHaveLength(2);
+  await tick(STALE_POLL_MS * 2 - 1);
+  expect(tasteGets(fetcher), '第二次还是旧的，等四秒').toHaveLength(2);
+  await tick(1);
+  expect(tasteGets(fetcher)).toHaveLength(3);
+  await tick(STALE_POLL_MS * 4);
+  expect(tasteGets(fetcher)).toHaveLength(4);
+  await tick(60_000);
+  expect(tasteGets(fetcher)).toHaveLength(4);
 });
 
 it('重算失败时不再轮询，提示条说明更新失败，「立即重试」让服务端跳过等待再算一次', async () => {
@@ -422,6 +443,20 @@ it('口味总结那几条各走各的出口：探索交信号，下一步交路�
   expect(props.onSignal.mock.calls).toEqual([['tag', '标签丙']]);
   await click(rowNamed(host, '去复核'));
   expect(props.navigate.mock.calls).toEqual([['/review']]);
+});
+
+it('口味总结里的 Peach 偏好标签逐个可点，点了按标签交信号；没有结构化标签时照读拼好的一句', async () => {
+  const points = [
+    { label: '主维度', text: '维度甲' },
+    { label: 'Peach 偏好', text: '标签丁、标签戊', items: [{ name: '标签丁', count: 4 }, { name: '标签戊', count: 2 }] },
+  ];
+  const base = payload();
+  const { props, host } = await open({ taste: [payload({ analysis: { ...base.analysis, points } })] });
+  const tags = host.querySelector('ul[aria-label="Peach 偏好"]')!;
+  expect([...tags.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['标签丁4', '标签戊2']);
+  await click(tags.querySelector('[aria-label="按标签「标签戊」浏览，2 部作品有观看或评价记录"]'));
+  expect(props.onSignal.mock.calls).toEqual([['tag', '标签戊']]);
+  expect(host.textContent).toContain('维度甲');
 });
 
 it('卸载之后不再敲库：后台那一趟的轮询跟着这棵根走', async () => {

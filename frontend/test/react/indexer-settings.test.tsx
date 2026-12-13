@@ -28,6 +28,25 @@ it('普通 HTTP 的随机源支持添加、编辑、移除和保存索引器', a
   expect(sent.indexers[0].key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 });
 afterEach(() => queryClient.clear());
+it('清除单个索引器的密钥时保留未提交的表单内容', async () => {
+  const row = { key: 'one', name: '原名称', url: 'https://example.com/api', enabled: true, api_key_set: true };
+  const fetch = vi.fn(async (_url: string, options?: RequestInit) => ({
+    ok: true, status: 200, json: async () => ({ indexers: [{ ...row, api_key_set: !options?.body }], max_indexers: 4 }),
+  }));
+  vi.stubGlobal('fetch', fetch);
+  const host = await mount(<QueryClientProvider client={queryClient}><IndexerSettings receipt={vi.fn()} /></QueryClientProvider>);
+  await settle();
+  await click([...host.querySelectorAll('button[aria-expanded]')].find(button => button.textContent?.includes(row.name)));
+  const name = host.querySelector<HTMLInputElement>('input[type="text"]')!;
+  await type(name, '待保存名称');
+  await click(buttonNamed('清除已保存的 API key', host));
+  await settle();
+  const writes = fetch.mock.calls.flatMap(([, options]) => options?.body ? [JSON.parse(String(options.body))] : []);
+  expect(writes).toEqual([{ action: 'remove_api_key', key: 'one' }]);
+  expect(name.value).toBe('待保存名称');
+  expect(buttonNamed('清除已保存的 API key', host)).toBeNull();
+});
+
 it('进入资源搜索设置时先读取当前值，再创建表单草稿', async () => {
   const row = { key: 'one', name: '缓存名称', url: 'https://example.com/api', enabled: true, api_key_set: false };
   queryClient.setQueryData(['indexers'], { indexers: [row], max_indexers: 4 });

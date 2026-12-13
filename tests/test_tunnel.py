@@ -156,7 +156,7 @@ class TunnelPlanTests(unittest.TestCase):
         ca.parent.mkdir(parents=True)
         ca.write_bytes(b"ca")
         origin = tunnel.origin_for_config(
-            self.config, standalone_mode=False, lan_address="192.0.2.162",
+            self.config, loopback_http=False, lan_address="192.0.2.162",
             https_port=8443,
         )
         self.assertEqual(origin.url, "https://192.0.2.162:8443")
@@ -166,7 +166,7 @@ class TunnelPlanTests(unittest.TestCase):
         ca.parent.mkdir(parents=True)
         ca.write_bytes(b"ca")
         origin = tunnel.origin_for_config(
-            self.config, standalone_mode=False, lan_address="2001:db8::5",
+            self.config, loopback_http=False, lan_address="2001:db8::5",
         )
         self.assertEqual(origin.url, "https://[2001:db8::5]:443")
 
@@ -418,7 +418,7 @@ class TunnelManagerTests(unittest.TestCase):
         )
         snapshot = tunnel.saved_snapshot(state_dir)
         self.assertEqual(snapshot.state, "stopped")
-        self.assertIn("上一次", snapshot.error)
+        self.assertEqual(snapshot.error, "上次 Tunnel 运行意外中断，结果无法确认")
 
     def test_missing_state_file_is_a_clean_stopped_snapshot(self):
         snapshot = tunnel.saved_snapshot(self.root / "state")
@@ -744,6 +744,30 @@ class NamedTunnelRouteTests(unittest.TestCase):
         self.assertTrue(result["token_set"])
         self.assertTrue(result["named_available"])
 
+    def test_docker_configuration_and_restart_use_the_container_listener(self):
+        binary = self.root / "cloudflared"
+        binary.touch()
+        access.save(self.settings.access_path, "a-strong-test-password")
+        self.settings.tls_enabled = False
+        self.settings.tunnel_origin_port = 18902
+        self.settings.tunnel_lan_address = None
+        self.settings.tunnel_binary = str(binary)
+        self.settings.tunnel_ca_path = self.root / "missing-ca.crt"
+        self.settings.mdns_name = ""
+        with mock.patch.dict(os.environ, PEACH_DISTRIBUTION="docker", PEACH_CLOUDFLARED=str(binary)):
+            _result, _written, manager, _planner = self.save(
+                {"enabled": True, "mode": "quick"}, plan_for_config=tunnel.plan_for_config)
+            quick = manager.start.call_args.args[0]
+            restarted = tunnel.plan_for_settings(self.settings)
+            named_result, _, named_manager, _ = self.save(
+                {"enabled": True, "mode": "named", "hostname": "peach.example.com", "token": FAKE_TOKEN},
+                plan_for_config=tunnel.plan_for_config)
+        self.assertEqual(quick.command, restarted.command)
+        self.assertEqual(quick.origin.url, "http://127.0.0.1:18902")
+        self.assertNotIn("--origin-ca-pool", quick.command)
+        self.assertTrue(named_result["named_available"])
+        self.assertEqual(named_manager.start.call_args.args[0].mode, tunnel.NAMED_MODE)
+
     def test_the_response_never_carries_the_token_itself(self):
         result, _written, _manager, _planner = self.save({
             "enabled": True, "mode": "named",
@@ -768,13 +792,16 @@ class NamedTunnelRouteTests(unittest.TestCase):
             self.save({"enabled": False, "mode": "named", "hostname": "peach.example.com/admin"})
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("hostname", raised.exception.detail["errors"])
+        self.assertEqual(raised.exception.detail["error_codes"]["hostname"]["code"],
+                         raised.exception.detail["message_code"])
 
     def test_a_standalone_package_refuses_to_store_the_named_mode(self):
         with mock.patch.object(routes_configuration.distribution, "standalone", return_value=True):
             with self.assertRaises(HTTPException) as raised:
                 routes_configuration.tunnel_changes(self.config, {"mode": "named"})
         self.assertEqual(raised.exception.status_code, 400)
-        self.assertEqual(raised.exception.detail, tunnel.STANDALONE_NAMED_ERROR)
+        self.assertEqual((raised.exception.detail["message"], raised.exception.detail["message_code"]),
+                         (tunnel.STANDALONE_NAMED_ERROR, "errors.tunnel.standaloneQuickOnly"))
 
     def test_a_standalone_package_reports_that_the_named_mode_is_unavailable(self):
         with mock.patch.object(routes_configuration.distribution, "standalone", return_value=True):
@@ -1105,7 +1132,9 @@ class AccessTunnelInterlockTests(unittest.TestCase):
         response, write = self.save(manager)
         manager.stop.assert_called_once_with()
         self.assertFalse(write.call_args.args[0].tunnel.enabled)
-        self.assertIn("临时远程链接", json.loads(response.body)["tunnel_notice"])
+        body = json.loads(response.body)
+        self.assertIn("临时远程链接", body["tunnel_notice"])
+        self.assertEqual(body["tunnel_notice_code"], "labels.configuration.tunnelStopped")
 
     def test_disabling_the_password_without_a_tunnel_changes_nothing(self):
         manager = self.manager("stopped")

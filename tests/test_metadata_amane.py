@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from peach import metadata_amane
 from peach.jav_cover_fetch import NotFound, Unavailable
 from peach.library_processing import LibraryMetadataProvider, PROVIDER_NAMES, SOURCE_LABELS
-from peach.metadata import MetadataProviderError, extract_peach_fields
+from peach.metadata import MetadataProviderError, extract_peach_fields, relayed
 from peach.metadata_policy import SOURCE_SPECS
 from peach.metadata_routes import AMANE_OFFICIAL_STAGE, AMANE_STAGE
 from peach.scraping_access import SourcePaused, cooldown_state, paused_until, pause_source
@@ -139,6 +139,11 @@ class RebuildTests(unittest.TestCase):
                 failed = metadata_amane.rebuild(tools, runner=lambda *a, **k: completed("", 2, "boom"))
                 self.assertFalse(failed["ok"])
                 self.assertIn("boom", failed["error"])
+                # 长输出保留首行，末尾从整行截起，摘要不会从半个词开始。
+                stderr = "× Failed to fetch amane\n" + "".join(f"  line {index:03d} detail detail\n" for index in range(80))
+                long = metadata_amane.rebuild(tools, runner=lambda *a, **k: completed("", 1, stderr))["error"]
+                self.assertTrue(long.startswith("uv sync 失败（exit 1）：× Failed to fetch amane\n…\n  line "), long[:80])
+                self.assertTrue(long.endswith("line 079 detail detail"))
                 python = metadata_amane.bridge_python(tools)
 
                 def build(*args, **kwargs):
@@ -146,8 +151,8 @@ class RebuildTests(unittest.TestCase):
                                      getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                     python.parent.mkdir(parents=True, exist_ok=True)
                     python.write_text("", encoding="utf-8")
-                    write_amane_metadata(tools, "0.22.1")
-                    return completed(json.dumps({"ok": True, "amane": {"version": "0.22.1"},
+                    write_amane_metadata(tools)
+                    return completed(json.dumps({"ok": True, "amane": {"version": metadata_amane.locked_version()},
                                                  "sites": list(metadata_amane.SITES)}))
 
                 done = metadata_amane.rebuild(tools, runner=build)
@@ -324,7 +329,9 @@ class PreparationTests(unittest.TestCase):
             calls = []
             with patch.object(metadata_amane, "find_uv", return_value=Path("uv.exe")):
                 rebuilt = metadata_amane.rebuild(tools, runner=lambda *a, **k: calls.append(a) or completed(""), root=empty)
-            self.assertEqual(rebuilt, {"ok": False, "error": facts["problem"]})
+            self.assertEqual(rebuilt, {"ok": False, "error": facts["problem"],
+                                       "message_code": "errors.metadataAmane.bundleFileMissing",
+                                       "message_params": {"path": str(empty / "pyproject.toml")}})
             self.assertEqual(calls, [])
 
     def test_an_unreadable_or_unpinned_manifest_is_a_problem_too(self):
@@ -362,7 +369,7 @@ class PreparationTests(unittest.TestCase):
             python.parent.mkdir(parents=True)
             python.write_text("", encoding="utf-8")
             self.assertFalse(metadata_amane.describe(tools)["installed"])
-            write_amane_metadata(tools, "0.22.1", ready=True)
+            write_amane_metadata(tools, ready=True)
             self.assertTrue(metadata_amane.describe(tools)["installed"])
 
     def test_runtime_receipts_require_the_current_dependency_lock(self):
@@ -408,13 +415,13 @@ class PreparationTests(unittest.TestCase):
         with patch("httpx.Client", lambda **kw: Client(200, {"tag_name": "v0.17.0"})):
             self.assertEqual(metadata_amane.latest_upstream_tag({"trust_env": False}), "v0.17.0")
         with patch("httpx.Client", lambda **kw: Client(403, {"message": "rate limited"})):
-            self.assertEqual(metadata_amane.latest_upstream_tag({"trust_env": False}), "未取得")
+            self.assertEqual(metadata_amane.latest_upstream_tag({"trust_env": False}), "查询失败")
 
         def explode(**kw):
             raise OSError("no network")
 
         with patch("httpx.Client", explode):
-            self.assertEqual(metadata_amane.latest_upstream_tag({"trust_env": False}), "未取得")
+            self.assertEqual(metadata_amane.latest_upstream_tag({"trust_env": False}), "查询失败")
 
 
 class ProxyArgumentTests(unittest.TestCase):
@@ -685,6 +692,41 @@ class PayloadTests(unittest.TestCase):
             "actresses": [{"japanese_name": "女優"}], "genres": ["a", "b"], "plot": "",
         })
 
+    def test_date_report_requires_the_full_code_and_matching_studio_for_avsox(self):
+        code = '040221_001'
+        for site, number, maker, studio, accepted in (
+            ('avsox', code, '一本道', '1Pondo', True),
+            ('avsox', code, '厂牌乙', '1Pondo', False),
+            ('avsox', code, '一本道', None, False),
+            ('avsox', code, '', '1Pondo', False),
+            ('avsox', '040221-001', '一本道', '1Pondo', False),
+            ('freejavbt', '040221-001', '一本道', '1Pondo', False),
+            ('freejavbt', code, '一本道', None, True),
+        ):
+            with self.subTest(site=site, number=number, maker=maker, studio=studio):
+                document = json.loads(report(**{site: {'status': 'found', 'metadata': {
+                    **FOUND['metadata'], 'number': number, 'studio': maker,
+                }}}))
+                found, failures = metadata_amane.split_report(code, document, studio=studio)
+                self.assertEqual(bool(found), accepted)
+                if not accepted:
+                    self.assertEqual(failures[site].kind, 'unavailable')
+                    self.assertEqual(failures[site].detail, 'identity_ambiguous')
+
+    def test_unverified_date_candidates_do_not_block_collection_or_supply_auto_apply(self):
+        from peach.library_processing import _answered_sources
+        from peach.metadata_auto_apply import _evidence_candidates
+        code = '040221_001'
+        candidate = {'source': 'avsox', 'value': '厂牌甲', 'display_value': '厂牌甲'}
+        for checked in (False, True):
+            with self.subTest(checked=checked):
+                current = {**candidate, 'date_identity_checked': True} if checked else candidate
+                group = {'code': code, 'candidates_json': json.dumps([current])}
+                self.assertEqual(_answered_sources({'asset:1:studio': group}, 'asset:1', ('studio',)),
+                                 {'avsox'} if checked else set())
+                self.assertEqual(_evidence_candidates({'code': code, 'candidates': [current]}, 'studio'),
+                                 [current] if checked else [])
+
     def test_split_report_keeps_hits_that_identify_the_code_and_files_the_rest(self):
         wrong = {"status": "found", "metadata": {**FOUND["metadata"], "number": "FC2-PPV-7654321", "source_url": "https://freejavbt.com/FC2-PPV-7654321"}}
         found, failures = metadata_amane.split_report("FC2-PPV-1234567", json.loads(report(
@@ -746,7 +788,8 @@ class FailureMappingTests(unittest.TestCase):
         for reason in ("not_found", "timeout", "server_error", "parse_error", "age_verification", "login_required"):
             self.assertEqual(metadata_amane.cooldown_action(
                 metadata_amane.failure_error("avsox", {"reason": reason})), "")
-        self.assertEqual(metadata_amane.cooldown_action(MetadataProviderError("plain")), "")
+        # 桥报告里只有一句原文、没有细档的失败（`_bridge_report`）。
+        self.assertEqual(metadata_amane.cooldown_action(MetadataProviderError(*relayed("bridge error"))), "")
 
     def test_a_region_lock_or_a_bare_403_pauses_the_site_but_is_not_a_miss(self):
         """被挡与没有要分开：地区限制和裸 403 让整站冷却，不冻进「没有」的记忆。"""
@@ -874,13 +917,13 @@ class ProviderStageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             provider = LibraryMetadataProvider(self.secrets, tools_root=Path(empty))
             self.addCleanup(provider.transport.close)
-            failure = metadata_amane.PreparationError("amane 运行环境下载失败")
+            failure = metadata_amane.PreparationError("errors.metadataAmane.runtimeUnavailable")
             with patch.object(metadata_amane, "ensure", side_effect=failure) as prepare:
                 for code in ("HEYZO-1380", "HEYZO-1381"):
                     with self.assertRaises(Unavailable) as caught:
                         provider.amane(code, route=("avsox",))
                 self.assertEqual(prepare.call_count, 1)
-        self.assertIn("amane 运行环境下载失败", str(caught.exception))
+        self.assertIn("amane 运行环境不可用", str(caught.exception))
 
     def test_a_route_without_bridge_sites_is_not_found_without_a_subprocess(self):
         provider = self.provider(report())

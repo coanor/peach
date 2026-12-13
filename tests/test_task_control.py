@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from contextvars import copy_context
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
+
+import psutil
 
 from peach import job_recovery, task_control, update_tasks
 from peach.jobs import BackgroundJob
@@ -31,7 +35,195 @@ for _ in range(int(sys.argv[2])):
 """
 
 
+@contextmanager
+def idle_clock_after_first_output(chunks):
+    """`task_control` 读到的单调时钟扣掉子进程「已拉起、还没有第一段输出（`chunks` 为空）」那一段。
+
+    空闲期限按产品语义从起进程算起；测试子进程的解释器启动（venv 转发器、site 导入）在本机
+    满载时要 1～2 秒，与被测的「输出续命」「暂停不计时」无关。拉起之前和第一段输出之后都按
+    真实时间走，输出间隔与暂停时长照实计。
+    """
+    real, spawn = time.monotonic, subprocess.Popen
+    launched, first = [], []
+
+    def popen(*args, **kwargs):
+        if not launched:
+            launched.append(real())
+        return spawn(*args, **kwargs)
+
+    def monotonic():
+        now = real()
+        if not launched:
+            return now
+        if not chunks:
+            return launched[0]
+        if not first:
+            first.append(now)
+        return now - (first[0] - launched[0])
+    clock = types.ModuleType('time')
+    clock.__dict__.update(time.__dict__)
+    clock.monotonic = monotonic
+    with patch.object(task_control, 'time', clock), patch.object(subprocess, 'Popen', popen):
+        yield
+
+
+@contextmanager
+def clock_by_output(chunks, step=.5):
+    """`task_control` 读到的单调时钟只随收到的输出前进：每段 `step` 秒，没有输出时停着。
+
+    只用于不挂任务控制的 `run`：等待循环每轮最多交一段输出给回调，空闲判定因此只看输出段数，
+    与起进程、机器负载无关。
+    """
+    clock = types.ModuleType('time')
+    clock.__dict__.update(time.__dict__)
+    clock.monotonic = lambda: step * len(chunks)
+    with patch.object(task_control, 'time', clock):
+        yield
+
+
 class TaskControlTests(unittest.TestCase):
+    def test_output_activity_allows_a_process_to_outlive_the_idle_timeout(self):
+        # 子进程等回调确认上一行才打印下一行，一行一段；八段共 4 秒，超过 0.8 秒的空闲期限，
+        # 而相邻两段只隔 0.5 秒。输出不续命的话第二段之后就判超时。
+        acks = self.root / 'acks'
+        acks.mkdir()
+        command = [sys.executable, '-u', '-c',
+                   "import sys, time\nfrom pathlib import Path\n"
+                   "for i in range(8):\n"
+                   "    print(i, flush=True)\n"
+                   "    while not (Path(sys.argv[1]) / str(i)).exists(): time.sleep(.01)\n", str(acks)]
+        chunks = []
+
+        def received(chunk):
+            chunks.append(chunk)
+            for line in b''.join(chunks).split():
+                (acks / line.decode()).touch()
+        with clock_by_output(chunks):
+            result = task_control.run(command, capture_output=True, idle_timeout=.8, on_stdout=received)
+        self.assertGreater(.5 * len(chunks), .8)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(b''.join(chunks), result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 8)
+
+    def test_a_stalled_process_is_reaped_and_retains_its_output(self):
+        ready = self.root / 'stalled-ready'
+        command = [sys.executable, '-u', '-c',
+                   "import subprocess,sys,time; from pathlib import Path; "
+                   "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+                   "print('started',child.pid,flush=True); Path(sys.argv[1]).touch(); time.sleep(30)", str(ready)]
+        with self.record_child(), self.process_output_started(ready):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                task_control.run(command, capture_output=True, idle_timeout=.8)
+        self.assertIn(b'started', caught.exception.output)
+        self.assertFalse(psutil.pid_exists(int(caught.exception.output.split()[1])))
+        self.assertIsNotNone(self.children[-1].poll())
+
+    def test_reaping_returns_when_an_escaped_grandchild_still_holds_the_output_pipes(self):
+        marker = self.root / 'grandchild-pid'
+        command = [sys.executable, '-c',
+                   "import subprocess,sys; from pathlib import Path; "
+                   "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],"
+                   "stdout=sys.stdout,stderr=sys.stderr); Path(sys.argv[1]).write_text(str(child.pid))",
+                   str(marker)]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.children.append(process)
+        self.wait_until(lambda: process.poll() is not None and marker.is_file(), '子进程没有派出孙进程')
+        grandchild = psutil.Process(int(marker.read_text()))
+        self.addCleanup(lambda: psutil.wait_procs([grandchild], timeout=5))
+        self.addCleanup(grandchild.kill)
+        started = time.monotonic()
+        with patch.object(task_control, 'REAP_SECONDS', .5), \
+                self.assertLogs('peach.task_control', 'WARNING') as logged:
+            output = task_control._reap_process(process, None)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(output, (b'', b''))
+        self.assertTrue(grandchild.is_running())
+        self.assertIn(str(process.pid), logged.output[0])
+
+    def test_stderr_activity_does_not_extend_the_stdout_idle_timeout(self):
+        command = [sys.executable, '-u', '-c',
+                   "import sys,time; [(print('decode error', file=sys.stderr, flush=True), time.sleep(.1)) "
+                   "for _ in range(300)]"]
+        with self.record_child(), self.assertRaises(subprocess.TimeoutExpired) as caught:
+            task_control.run(command, capture_output=True, idle_timeout=.8)
+        self.assertIn(b'decode error', caught.exception.stderr)
+        self.assertIsNotNone(self.children[-1].poll())
+
+    def test_output_monitor_keeps_the_text_result_and_binary_callback_contracts(self):
+        chunks = []
+        command = [sys.executable, '-u', '-c', "print('sample')"]
+        with clock_by_output(chunks):
+            result = task_control.run(command, capture_output=True, text=True, encoding='utf-8',
+                                      idle_timeout=1, on_stdout=chunks.append)
+        self.assertEqual(result.stdout, 'sample\n')
+        self.assertEqual(b''.join(chunks).replace(b'\r\n', b'\n'), b'sample\n')
+        with self.assertRaisesRegex(ValueError, 'capture_output'):
+            task_control.run(command, idle_timeout=1)
+
+    def test_a_pause_requested_inside_progress_projection_suspends_the_owned_child(self):
+        path = self.root / 'heartbeat-progress'
+        ready = self.root / 'progress-ready'
+        chunks = []
+        def work(job, identity):
+            def progress(chunk):
+                chunks.append(chunk)
+                if len(chunks) == 1:
+                    task_control.request(self.store, job.snapshot()['run_id'], 'pause')
+                job.update(identity, checked=len(chunks))
+            command = [sys.executable, '-u', '-c',
+                       "import sys,time\nfrom pathlib import Path\n"
+                       "p, ready = map(Path, sys.argv[1:])\n"
+                       "for i in range(200):\n"
+                       "    p.write_bytes(str(i).encode())\n"
+                       "    print(i, flush=True)\n"
+                       "    if i == 0: ready.touch()\n"
+                       "    time.sleep(.15)\n", str(path), str(ready)]
+            task_control.run(command, capture_output=True, idle_timeout=.8, on_stdout=progress)
+        with self.record_child(), self.process_output_started(ready):
+            job, original = self.start(work)
+            run_id = original['run_id']
+
+            def paused():
+                state = self.state(run_id)
+                self.assertIsNotNone(state, f'暂停前任务已结束：{job.snapshot()!r}')
+                return state['state'] == 'paused'
+
+            self.wait_until(paused)
+            before = path.read_bytes()
+            time.sleep(1)
+            self.assertEqual(path.read_bytes(), before)
+            count = len(chunks)
+            task_control.request(self.store, run_id, 'resume')
+            self.wait_until(lambda: len(chunks) > count)
+            self.assertEqual(self.store.get(run_id).status, 'running')
+            task_control.request(self.store, run_id, 'cancel')
+            job.thread.join(5)
+            self.assertFalse(job.thread.is_alive())
+            self.assertEqual(self.store.get(run_id).status, 'cancelled', job.snapshot())
+
+    def test_idle_timeout_excludes_a_user_pause_and_cancel_reaps_the_process(self):
+        chunks = []
+        command = [sys.executable, '-u', '-c',
+                   "import time; [(print(i, flush=True), time.sleep(.15)) for i in range(200)]"]
+        def work(_job, _identity):
+            task_control.run(command, capture_output=True, idle_timeout=.8, on_stdout=chunks.append)
+        with self.record_child(), idle_clock_after_first_output(chunks):
+            job, original = self.start(work)
+            self.wait_until(lambda: len(chunks) >= 2)
+            run_id = original['run_id']
+            task_control.request(self.store, run_id, 'pause')
+            self.wait_until(lambda: self.state(run_id)['state'] == 'paused')
+            time.sleep(1)
+            count = len(chunks)
+            task_control.request(self.store, run_id, 'resume')
+            self.wait_until(lambda: len(chunks) > count)
+            self.assertEqual(self.store.get(run_id).status, 'running')
+            task_control.request(self.store, run_id, 'cancel')
+            job.thread.join(5)
+            self.assertFalse(job.thread.is_alive())
+            self.assertEqual(self.store.get(run_id).status, 'cancelled')
+            self.assertIsNotNone(self.children[-1].poll())
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -95,9 +287,134 @@ class TaskControlTests(unittest.TestCase):
 
         return patch('peach.task_control.subprocess.Popen', side_effect=create)
 
+    @contextmanager
+    def process_output_started(self, ready):
+        wait_process = task_control._wait_process
+
+        def wait(process, *args, **kwargs):
+            self.wait_until(ready.is_file, '真实子进程尚未完成首个输出')
+            return wait_process(process, *args, **kwargs)
+
+        with patch('peach.task_control._wait_process', wait):
+            yield
+
     @staticmethod
     def child_command(path, count):
         return [sys.executable, '-u', '-c', HEARTBEAT_CHILD, str(path), str(count)]
+
+    def test_new_tasks_snapshot_the_default_and_runtime_speed_stays_local(self):
+        from peach.processing_control import default_mode
+        from peach.web_settings import w_settings
+        w_settings(self.store.database, {'taskSpeedMode': 'low'})
+        first = self.store.start('scan', trigger='manual')
+        w_settings(self.store.database, {'taskSpeedMode': 'high'})
+        second = self.store.start('probe', trigger='manual')
+        self.assertEqual(self.state(first.id)['speed_mode'], 'low')
+        self.assertEqual(self.state(second.id)['speed_mode'], 'high')
+        task_control.request(self.store, first.id, 'set_speed', mode='standard')
+        self.assertEqual(self.state(first.id)['speed_mode'], 'standard')
+        self.assertEqual(self.state(second.id)['speed_mode'], 'high')
+        self.assertEqual(default_mode(self.store.database), 'high')
+        with self.assertRaises(ValueError):
+            task_control.request(self.store, first.id, 'set_speed', mode='fast')
+        self.assertEqual(self.state(first.id)['speed_mode'], 'standard')
+
+    def test_parent_speed_reaches_existing_and_future_followups_and_preserves_pause(self):
+        parent = self.store.start('parent', trigger='manual')
+        child_id = self.store.enqueue_followups(parent.id, [('leaf:1', 'leaf', '')])['queued'][0]
+        task_control.request(self.store, parent.id, 'pause')
+        task_control.request(self.store, parent.id, 'set_speed', mode='low')
+        self.assertEqual(self.state(child_id)['state'], 'paused')
+        self.assertEqual(self.state(child_id)['speed_mode'], 'low')
+        task_control.request(self.store, child_id, 'set_speed', mode='high')
+        self.assertEqual(self.state(parent.id)['speed_mode'], 'low')
+        child = self.store.get(child_id)
+        self.store.finish(child_id, 'succeeded')
+        continued = self.store.continue_followup(child)
+        self.assertEqual(self.state(continued)['speed_mode'], 'high')
+        task_control.request(self.store, parent.id, 'set_speed', mode='standard')
+        self.assertEqual(self.state(continued)['speed_mode'], 'standard')
+        later = self.store.enqueue_followups(parent.id, [('leaf:2', 'leaf', '')])['queued'][0]
+        self.assertEqual(self.state(later)['speed_mode'], 'standard')
+        reopened = task_control.Control(TaskRunStore(self.db), later)
+        self.assertEqual(reopened.mode, 'standard')
+
+    def test_generic_tasks_share_io_intervals_and_ffmpeg_thread_options(self):
+        from peach.processing_control import checkpoint, ffmpeg_options, low_mode
+        run = self.store.start('probe', trigger='manual')
+        with task_control.bind(self.store, run.id) as control:
+            for mode, interval, threads in (('low', 1.5, ['-threads', '1']),
+                                             ('standard', .25, ['-threads', '2']),
+                                             ('high', 0, [])):
+                task_control.request(self.store, run.id, 'set_speed', mode=mode)
+                with patch.object(control, 'checkpoint'), patch('peach.task_control.time.monotonic', return_value=100):
+                    checkpoint('network')
+                    self.assertEqual(control.next_work['network'], 100 + interval)
+                self.assertEqual(ffmpeg_options(), threads)
+                self.assertEqual(low_mode(), mode == 'low')
+
+    def test_speed_initialization_failure_rolls_back_the_task_and_its_mutex(self):
+        with patch('peach.task_control.atomic_write_text', side_effect=PermissionError('speed file denied')):
+            with self.assertRaises(PermissionError):
+                self.store.start('probe', trigger='manual', mutex_key='probe')
+        self.assertEqual(self.store.query(), [])
+        parent = self.store.start('probe', trigger='manual', mutex_key='probe')
+        with patch('peach.task_control.atomic_write_text', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.store.enqueue_followups(parent.id, [('leaf:1', 'leaf', '')])
+        self.assertEqual(self.store.children(parent.id), [])
+        child = self.store.get(self.store.enqueue_followups(parent.id, [('leaf:1', 'leaf', '')])['queued'][0])
+        self.store.finish(child.id, 'succeeded')
+        with patch('peach.task_control.atomic_write_text', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.store.continue_followup(child)
+        self.assertEqual([row.id for row in self.store.children(parent.id)], [child.id])
+
+    def test_prune_removes_expired_speed_files_and_preserves_active_and_recent_runs(self):
+        old = self.store.start('probe', trigger='manual')
+        self.store.finish(old.id, 'succeeded')
+        recent = self.store.start('probe', trigger='manual')
+        self.store.finish(recent.id, 'succeeded')
+        active = self.store.start('probe', trigger='manual')
+        root = update_tasks.state_for(self.db).parent / 'task-controls'
+        orphan = root / '999999.speed.json'
+        orphan.write_text('{"speed_mode":"high"}', encoding='utf-8')
+        self.assertEqual(self.store.prune('probe', keep=1), 1)
+        self.assertFalse((root / f'{old.id}.speed.json').exists())
+        self.assertFalse(orphan.exists())
+        self.assertTrue((root / f'{recent.id}.speed.json').exists())
+        self.assertTrue((root / f'{active.id}.speed.json').exists())
+        (root / f'{active.id}.speed.json').unlink()
+        self.assertEqual(self.state(active.id)['speed_mode'], 'standard')
+        self.assertIsNone(task_control.speed_mode(self.db, active.id, default=None))
+
+    def test_finished_runs_leave_no_runtime_files_while_live_families_keep_their_intent(self):
+        root = update_tasks.state_for(self.db).parent / 'task-controls'
+
+        def files(run_id):
+            return sorted(path.name.split('.')[1] for path in root.glob(f'{run_id}.*.json'))
+
+        with self.store.track('probe', trigger='manual') as handle:
+            self.assertEqual(files(handle.run_id), ['observed', 'resources', 'speed'])
+        self.assertEqual(files(handle.run_id), ['speed'])
+        parent = self.store.start('chain', trigger='manual')
+        with task_control.bind(self.store, parent.id):
+            child = self.store.enqueue_followups(parent.id, [('leaf:1', 'leaf', '')])['queued'][0]
+            task_control.request(self.store, parent.id, 'pause')
+        self.store.finish(parent.id, 'succeeded')
+        running = self.store.start('other', trigger='manual')
+        orphan = '999999'
+        for kind in ('observed', 'resources', 'request', 'speed'):
+            (root / f'{orphan}.{kind}.json').write_text('{}', encoding='utf-8')
+        with task_control.bind(self.store, running.id):
+            self.store.prune('probe')
+            self.assertEqual(files(running.id), ['observed', 'resources', 'speed'])
+        # 已结束的父任务还有在排的后继：后继沿用它的暂停与速度，即时状态没有读者了。
+        self.assertEqual(files(parent.id), ['request', 'speed'])
+        self.assertEqual(files(child), ['request', 'speed'])
+        self.assertEqual(self.state(child)['state'], 'paused')
+        self.assertEqual(files(orphan), [])
+        self.assertEqual(task_control.prune_controls(self.store), 0)
 
     def test_pause_and_resume_keep_the_same_job_and_run_without_progress_while_paused(self):
         finish = self.event()
@@ -129,6 +446,42 @@ class TaskControlTests(unittest.TestCase):
         self.assertFalse(job.thread.is_alive())
         self.assertEqual(self.store.get(run_id).status, 'succeeded')
 
+    def test_paused_work_rereads_its_control_slowly_and_wakes_on_a_resume_from_this_process(self):
+        finish = self.event()
+        progress = []
+
+        def work(job, identity):
+            while not finish.is_set():
+                task_control.checkpoint()
+                progress.append(identity)
+                time.sleep(.01)
+            job.update(identity, status='complete')
+
+        _job, original = self.start(work)
+        self.wait_until(lambda: len(progress) >= 2)
+        run_id = original['run_id']
+        task_control.request(self.store, run_id, 'pause')
+        self.wait_until(lambda: self.state(run_id)['state'] == 'paused')
+        reads = []
+        intent = task_control.intent
+        with patch.object(task_control, 'intent', side_effect=lambda *args: reads.append(1) or intent(*args)):
+            time.sleep(1.5)
+        # 停稳之后约每秒重读一次控制文件，而不是每 0.1 秒。
+        self.assertLessEqual(len(reads), 3)
+        paused_count = len(progress)
+        resumed = time.monotonic()
+        task_control.request(self.store, run_id, 'resume')
+        self.wait_until(lambda: len(progress) > paused_count)
+        self.assertLess(time.monotonic() - resumed, .5)
+        # 别的进程写下的继续（本进程收不到叫醒）在一个重读间隔内生效。
+        task_control.request(self.store, run_id, 'pause')
+        self.wait_until(lambda: self.state(run_id)['state'] == 'paused')
+        paused_count = len(progress)
+        with update_tasks._mutex(update_tasks.state_for(self.db)):
+            task_control._request(self.store, run_id, 'resume')
+        self.wait_until(lambda: len(progress) > paused_count, timeout=task_control.PAUSED_POLL_SECONDS + 1)
+        finish.set()
+
     def test_cancel_stays_running_until_work_exits_and_rejects_a_stale_resume(self):
         entered, reach_checkpoint = self.event(), self.event()
         unwinding, allow_exit = self.event(), self.event()
@@ -147,7 +500,7 @@ class TaskControlTests(unittest.TestCase):
         run_id = original['run_id']
         task_control.request(self.store, run_id, 'cancel')
         self.assertEqual(self.store.get(run_id).status, 'running')
-        self.assertEqual(self.state(run_id), {'state': 'cancelling', 'actions': []})
+        self.assertEqual(self.state(run_id), {'state': 'cancelling', 'actions': [], 'speed_mode': 'standard'})
         with self.assertRaises(ValueError):
             task_control.request(self.store, run_id, 'resume')
         reach_checkpoint.set()
@@ -176,6 +529,28 @@ class TaskControlTests(unittest.TestCase):
         self.assertEqual(self.store.claim_followup(['leaf']).id, late_id)
         self.store.finish(late_id, 'succeeded')
         self.assertIsNone(self.state(parent.id))
+
+    def test_a_parent_with_many_queued_followups_is_projected_without_a_query_per_followup(self):
+        """一轮补全派出上千条后继：任务中心每次轮询算父卡的控制状态，连接数不随后继条数增长。"""
+        parent = self.store.start('parent', trigger='manual')
+        self.store.enqueue_followups(parent.id, [(f'leaf:{n}', 'leaf', f'后继 {n}') for n in range(50)])
+        self.store.finish(parent.id, 'succeeded')
+        original = self.store.database.read_connection
+        opened = []
+
+        def counted():
+            opened.append(1)
+            return original()
+
+        run = self.store.get(parent.id)
+        with patch.object(self.store.database, 'read_connection', side_effect=counted):
+            self.assertEqual(task_control.projection(self.store, run)['state'], 'running')
+            running = len(opened)
+            task_control.request(self.store, parent.id, 'pause')
+            opened.clear()
+            self.assertEqual(task_control.projection(self.store, run)['state'], 'paused')
+        self.assertLessEqual(running, 2)
+        self.assertLessEqual(len(opened), 3)
 
     def test_cancelled_parent_does_not_run_followups_enqueued_after_the_request(self):
         parent = self.store.start('parent', trigger='manual')
@@ -395,10 +770,12 @@ class TaskControlTests(unittest.TestCase):
 
     def test_timeout_keeps_partial_output_and_reaps_the_owned_child(self):
         run = self.store.start('timeout-output', trigger='manual')
+        ready = self.root / 'timeout-ready'
         command = [sys.executable, '-u', '-c',
-                   "import sys,time; print('partial-output',flush=True); "
-                   "print('partial-error',file=sys.stderr,flush=True); time.sleep(10)"]
-        with self.record_child(), task_control.bind(self.store, run.id):
+                   "import sys,time; from pathlib import Path; print('partial-output',flush=True); "
+                   "print('partial-error',file=sys.stderr,flush=True); Path(sys.argv[1]).touch(); time.sleep(10)",
+                   str(ready)]
+        with self.record_child(), self.process_output_started(ready), task_control.bind(self.store, run.id):
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
                 task_control.run(command, capture_output=True, timeout=1,
                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

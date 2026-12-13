@@ -5,6 +5,7 @@ import type { VjsPlayer } from '../src/player/types';
 import { mountPlaybackRate, playerMemory } from '../src/player/memory';
 import { mountPlayerRotation } from '../src/player/rotation';
 import { mountCaptionStyle } from '../src/player/subtitle-style';
+import { configurePlayer } from '../src/player/host';
 
 function mounted() {
   const video = document.createElement('video'), events = new EventTarget();
@@ -106,6 +107,27 @@ describe('统一播放文件记忆', () => {
 });
 
 describe('每部视频的字幕选择', () => {
+  it('shifts from the original cue times on repeated adjustment and resets the selected track', async () => {
+    const writes: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { writes.push(JSON.parse(String(init.body))); return new Response('{}') }
+      return new Response('{"selected":"sidecar:1","tracks":[],"subtitle_offsets":{"sidecar:1":500}}');
+    }));
+    const view = mounted();
+    const track = view.add('sidecar:1');
+    const cue = { startTime: 0.2, endTime: 2 };
+    Object.defineProperty(track, 'cues', { value: [cue] });
+    const session = new SubtitleSession(view.player, view.video);
+    await session.ready;
+    expect(cue).toEqual({ startTime: 0.7, endTime: 2.5 });
+    await session.setOffset(track, -500);
+    expect(cue).toEqual({ startTime: 0, endTime: 1.5 });
+    await session.setOffset(track, 0);
+    expect(cue).toEqual({ startTime: 0.2, endTime: 2 });
+    expect(writes).toEqual([{ subtitle_offsets: { 'sidecar:1': -500 } }, { subtitle_offsets: { 'sidecar:1': 0 } }]);
+    view.dispose();
+  });
+
   it('登记轨道的选择可通过字幕别名恢复', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ selected: 'sidecar:2', tracks: [] }))));
     const view = mounted(), session = new SubtitleSession(view.player, view.video);
@@ -146,5 +168,38 @@ describe('每部视频的字幕选择', () => {
     expect(track.mode).toBe('disabled');
     expect(writes).toEqual([{ selected: null }]);
     view.dispose();
+  });
+});
+
+describe('自动中文字幕设置', () => {
+  it('设置打开时读记忆带 auto=zh，由服务端推导中文轨；关着或没接宿主时不带', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => { urls.push(url); return new Response(JSON.stringify({ selected: null, tracks: [] })) }));
+    let auto = false;
+    configurePlayer({ stage: () => null, settings: () => ({ ambientMode: false, theaterMode: false, miniplayer: false, detailAutoplay: false,
+      javImage: 'cover', seekSeconds: 10, autoChineseSubtitles: auto }), saveSettings: () => {}, toast: () => {},
+    loadSourceStatus: async () => ({}), offlineReason: () => '' });
+    for (const value of [false, true]) {
+      auto = value;
+      const view = mounted();
+      await playerMemory(view.player).load();
+      view.dispose();
+    }
+    expect(urls).toEqual(['/api/player/memory?video=item%3A1', '/api/player/memory?video=item%3A1&auto=zh']);
+  });
+});
+
+describe('原生全屏的字幕显示', () => {
+  it('iOS 原生全屏时交还原生字幕轨道，回到页面内再由网页层绘制', () => {
+    const view = mounted(), cleanup = new AbortController(), root = view.player.el();
+    let mode = 'inline';
+    Object.defineProperty(view.video, 'webkitPresentationMode', { get: () => mode });
+    mountCaptionStyle(root, view.video, cleanup.signal);
+    expect(root.dataset.peachCaptions).toBe('');
+    mode = 'fullscreen'; view.video.dispatchEvent(new Event('webkitpresentationmodechanged'));
+    expect(root.dataset.peachCaptions).toBeUndefined();
+    mode = 'inline'; view.video.dispatchEvent(new Event('webkitpresentationmodechanged'));
+    expect(root.dataset.peachCaptions).toBe('');
+    cleanup.abort();
   });
 });

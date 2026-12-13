@@ -13,6 +13,15 @@ _ACTIVE = ContextVar('collection_source', default=None)
 PREVIEW_LIMIT = 20
 
 
+def _safe_params(value):
+    if isinstance(value, dict):
+        return {key: '<redacted>' if key.lower() in {'cookie', 'token', 'password', 'authorization', 'secret', 'api_key'}
+                else _safe_params(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_params(item) for item in value]
+    return value if value is None or isinstance(value, (int, float, bool)) else redact(str(value))[:1000]
+
+
 @contextmanager
 def bind(report):
     token = _REPORT.set(report)
@@ -25,8 +34,9 @@ def bind(report):
 def emit(source, label, action, status, **details):
     report = _REPORT.get()
     if report is not None:
+        from .library_processing import SOURCE_NAME_CODES
         report(dict(source=source, label=label, action=action, status=status,
-                    at=time.time(), active_source=_ACTIVE.get(), **details))
+                    at=time.time(), label_code=SOURCE_NAME_CODES.get(source), active_source=_ACTIVE.get(), **details))
 
 
 @contextmanager
@@ -39,14 +49,18 @@ def attempt(source, label, action):
     try:
         emit(source, label, action, 'running', attempt_id=identity)
         yield result
-    except Exception as error:
+    except BaseException as error:
         from .jav_cover_fetch import NotFound
+        from .library_processing import CoverKept
         from .sources.base import SourceFailure
         missing = isinstance(error, NotFound) or isinstance(error, SourceFailure) and error.kind == 'not_found'
         result.update(status=result['status'] if result['status'] != 'success'
-                      else 'cancelled' if isinstance(error, InterruptedError)
+                      else 'cancelled' if isinstance(error, (InterruptedError, KeyboardInterrupt))
+                      else 'kept' if isinstance(error, CoverKept)
                       else 'not_found' if missing else 'failed',
                       reason=redact(str(error))[:1000], error_type=type(error).__name__)
+        if code := getattr(error, 'code', None):
+            result.update(reason_code=code, reason_params=_safe_params(getattr(error, 'params', {})))
         raise
     finally:
         _ACTIVE.reset(token)

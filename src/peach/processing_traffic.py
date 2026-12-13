@@ -9,7 +9,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import PureWindowsPath
 
+from . import interface_text
 from .media_sources import CLOUD_LOCATIONS, cost_for
+
+#: 资料来源那几行的显示名（ADR-0159），与媒体库行的库名并列。
+METADATA_LABEL = 'labels.processingTraffic.metadata'
+#: 传输量取不到实际读数的原因；`unobserved` 里存的是这些 code。
+MOUNT_UNOBSERVED = 'labels.processingTraffic.mountUnobserved'
+MEDIA_READ_MISSING = 'labels.processingTraffic.mediaReadMissing'
 
 CURRENT = ContextVar('peach_processing_traffic', default=None)
 ROUTE = ContextVar('peach_processing_traffic_route', default='metadata')
@@ -71,7 +78,8 @@ def download_route(metered):
 
 
 class ProcessingTraffic:
-    def __init__(self, config, db_path, stage, asset_ids=None, *, resume_state=None, inventory_rows=()):
+    def __init__(self, config, db_path, stage, asset_ids=None, *, resume_state=None, inventory_rows=(),
+                 allow_metered=False):
         self.config, self.db_path, self.stage, self.asset_ids = config, db_path, stage, asset_ids
         self.lock = threading.RLock()
         self.publish = lambda: None
@@ -90,10 +98,9 @@ class ProcessingTraffic:
                     label=config.library_names.get(root) or root, root=root, location=location,
                     metered=connection == 'proxy', connection=connection, network=network,
                     used_bytes=0, remaining_min=0, remaining_max=0, unobserved=[])
-        for key, label, metered in [('metadata', '影片资料', True),
-                                     ('metadata-proxy', '影片资料', True),
-                                     ('metadata-direct', '影片资料', False)]:
-            self.rows[key] = dict(label=label, root='', location='metadata', metered=metered,
+        for key, metered in [('metadata', True), ('metadata-proxy', True), ('metadata-direct', False)]:
+            self.rows[key] = dict(label=interface_text.text(f'server:{METADATA_LABEL}'), label_code=METADATA_LABEL,
+                root='', location='metadata', metered=metered,
                 connection='proxy' if metered else 'direct',
                 network=True, used_bytes=0, remaining_min=0, remaining_max=0, unobserved=[])
         previous = (resume_state or {}).get('traffic') or {}
@@ -107,7 +114,12 @@ class ProcessingTraffic:
                 self.rows[old['key']].update(remaining_min=0, remaining_max=0)
         self.unknown_files = stage in ('all', 'scan') and asset_ids is None
         from .processing_traffic_plan import TrafficPlan
-        self.plan = TrafficPlan(config, stage, self._media_key)
+        from .library_processing import _configured_code_patterns, _processing_settings, source_budget_settings
+        settings = _processing_settings(db_path)
+        self.plan = TrafficPlan(config, stage, self._media_key,
+                                code_patterns=_configured_code_patterns(settings.get('codePatterns')),
+                                allow_metered=allow_metered)
+        self.plan.budget_bytes = source_budget_settings(settings)['sourceBudgetGigabytes'] * 1024 ** 3
         from .processing_storage import ProcessingStorage
         self.storage = ProcessingStorage(config)
         self.plan.completed.update(previous.get('completed_work', []))
@@ -154,7 +166,7 @@ class ProcessingTraffic:
             self.plan.refresh(rows)
             for row in self.rows.values():
                 if row['root'] and row['network']:
-                    self._reason(row, '挂载缓存与预读未观测')
+                    self._reason(row, MOUNT_UNOBSERVED)
 
     def start_metadata(self, code):
         from .library_processing import _provider_code
@@ -172,7 +184,7 @@ class ProcessingTraffic:
     def active_sample(self, value):
         self._active_sample.set(value)
 
-    def finish_work(self, stage, code=None, *, successful=True):
+    def finish_work(self, stage, code=None, *, successful=True, western_asset_id=None):
         with self.lock:
             if stage == 'metadata' and self.active_sample:
                 sample, self.active_sample = self.active_sample, None
@@ -182,7 +194,7 @@ class ProcessingTraffic:
                             self.plan.history.observe(sample['profile'] + ':' + key, amount)
                     self.plan.calibrate()
                     self.plan.history.save()
-            self.plan.finish(stage, code)
+            self.plan.finish(stage, code, western_asset_id=western_asset_id)
 
     def observe_media(self, path, kind, amount):
         key = self._media_key(path)
@@ -226,9 +238,9 @@ class ProcessingTraffic:
         key = self._media_key(path)
         if key is not None:
             if self.rows[key]['network']:
-                self.mark(key, '挂载缓存与预读未观测')
+                self.mark(key, MOUNT_UNOBSERVED)
             if missing:
-                self.mark(key, '媒体读取量未取得')
+                self.mark(key, MEDIA_READ_MISSING)
             self.add(key, size)
 
     def snapshot(self, *, finished=False):

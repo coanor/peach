@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from itertools import islice
+import json
 import os
 import sqlite3
 from statistics import median
 from contextlib import closing
 
 from .catalog_rules import is_local_extra
+from .catalog_vocabulary import PERFORMER_TAG_PREFIX
+from . import western_artwork
 
 MIB = 1024 ** 2
 
@@ -24,12 +27,12 @@ def ledger_rows(db_path, asset_ids=None, *, library_roots=()):
     query = """SELECT asset.*,
         EXISTS(SELECT 1 FROM asset_entity ae JOIN entity e ON ae.entity_id=e.id
                WHERE ae.asset_id=asset.id AND e.kind='performer') AS performers,
-        EXISTS(SELECT 1 FROM asset_tag t WHERE t.asset_id=asset.id AND t.tag NOT LIKE '演员:%') AS tags
+        EXISTS(SELECT 1 FROM asset_tag t WHERE t.asset_id=asset.id AND t.tag NOT LIKE ?) AS tags
         FROM asset WHERE medium='video' AND disposal IS NULL"""
-    parameters = []
+    parameters = [PERFORMER_TAG_PREFIX + '%']
     if asset_ids is not None:
-        query += ' AND id IN (' + ','.join('?' for _ in asset_ids) + ')'
-        parameters = asset_ids
+        query += ' AND id IN (SELECT value FROM json_each(?))'
+        parameters.append(json.dumps(asset_ids))
     with closing(sqlite3.connect(db_path, timeout=30)) as connection:
         connection.row_factory = sqlite3.Row
         return [dict(row) for row in connection.execute(query, parameters)
@@ -50,9 +53,14 @@ def typical_size(directory, pattern, fallback):
 
 
 class TrafficPlan:
-    def __init__(self, config, stage, media_key):
+    def __init__(self, config, stage, media_key, *, code_patterns, allow_metered=False):
         from .library_processing import _MissCache, _RemoteSession, misses_path
+        from .library_processing import MAX_SOURCE_BYTES
         self.config, self.stage, self.media_key = config, stage, media_key
+        self.code_patterns = code_patterns
+        #: 本趟采集预算里的下载字节上限；`ProcessingTraffic` 按账本设置换掉默认档。
+        self.budget_bytes = MAX_SOURCE_BYTES
+        self.allow_metered = allow_metered
         self.remote = _RemoteSession(config, None, _MissCache(misses_path(config)), retrying=False)
         self.cover_root = config.directory('generated') / 'covers'
         self.cover_bytes = typical_size(self.cover_root, '*.jpg', MIB // 2)
@@ -88,10 +96,11 @@ class TrafficPlan:
 
     def _network(self, source):
         from . import peach_proxy
-        from .scraping_access import values_for
+        from .scraping_access import SOURCES, values_for
         if source not in self.proxy:
             root = self.config.directory('secrets')
-            if values_for(root, source).get('network') == 'direct':
+            # 不在采集设置里的站（素人链上的认人 Wiki）没有单独的连接方式，同 `SourceTransport` 照 Peach 代理出网。
+            if source in SOURCES and values_for(root, source).get('network') == 'direct':
                 self.proxy[source] = False
             else:
                 try:
@@ -112,17 +121,16 @@ class TrafficPlan:
         self.extend(rows)
 
     def extend(self, rows):
-        from .library_processing import _provider_code, _scrapes_as_jav, _missing_fields
-        from .catalog_rules import release_code_from_filename
+        from .library_processing import _filename_code, _provider_code, _scrapes_as_jav, _missing_fields, preview_readable
         changed = set()
         for row in rows:
             self.assets.append(row)
-            if self.stage == 'previews' and row['location'] != 'local':
+            if self.stage == 'previews' and not preview_readable(row, self.config, allow_metered=self.allow_metered):
                 continue
             key = self.media_key(row['path'], row['location'])
             if key is None:
                 continue
-            code = _provider_code(row.get('code')) or release_code_from_filename(row.get('name') or '')
+            code = _provider_code(row.get('code')) or _filename_code(row, self.code_patterns)
             eligible = bool(code and _scrapes_as_jav(row, code))
             counts = self.counts.setdefault(key, dict(video_files=0, jav_files=0, titles=set()))
             counts['video_files'] += 1
@@ -137,8 +145,12 @@ class TrafficPlan:
                     if not self._ready(code):
                         self._add('local:' + path, key, self.cover_bytes)
                     title = self.titles.setdefault(code, dict(row=row, missing=set()))
-                    title['missing'].update(_missing_fields(row))
+                    if self.stage != 'covers':
+                        title['missing'].update(_missing_fields(row))
                     changed.add(code)
+                elif western_artwork.scene_identity(row) is not None:
+                    self._add('local:' + path, key, self.nfo_bytes)
+                    self._western_downloads(row, _missing_fields(row))
             self._media(row, key)
         for code in changed:
             token = 'metadata:' + code
@@ -149,6 +161,7 @@ class TrafficPlan:
             self._downloads(code, self.titles[code])
 
     def _media(self, row, key):
+        from .library_processing import preview_readable
         from .media_processing_policy import metadata_only
         from .media_sources import cost_for
         from .strm import skip_background_read
@@ -156,20 +169,22 @@ class TrafficPlan:
         if skip_background_read(path):
             return
         size = max(0, row.get('size') if row.get('size') is not None else 9 * 8 * MIB)
-        if (self.stage != 'metadata' and row.get('duration') is None
+        if (self.stage not in ('metadata', 'covers') and row.get('duration') is None
                 and cost_for(row['location'], path, self.config) == 'free'):
             self._add('media:' + path, key, min(size, self.history.average(key + ':probe', 8 * MIB)))
-        if (self.stage in ('all', 'collect', 'previews') and row['location'] == 'local'
+        if (self.stage in ('all', 'collect', 'previews')
+                and preview_readable(row, self.config, allow_metered=self.allow_metered)
                 and not row.get('snapshot_path') and not metadata_only(self.config.directory('state'))):
             self._add('media:' + path, key, min(size, 9 * self.history.average(key + ':frame', 8 * MIB)))
 
     def _downloads(self, code, title):
-        from .library_processing import _studio_evidence
+        from .library_processing import _dated_studio, _studio_evidence
         from .metadata_routes import stage_name
-        chain = self.remote._chain(code, *_studio_evidence(title['row']))
+        evidence = _studio_evidence(title['row'])
+        chain = self.remote._chain(code, *evidence)
         askable = self.remote._askable(chain, code)
         names = [source for source in askable if f'{code}-{source}.json'.casefold() in self.evidence_names]
-        cached = {source for source, _, _ in self.remote._cached_evidence(names, code)}
+        cached = {source for source, _, _ in self.remote._cached_evidence(names, code, studio=_dated_studio(evidence))}
         pending = [source for source in askable if source not in cached]
         token = 'metadata:' + code
         wants_cover = (not self._ready(code) and chain
@@ -206,16 +221,45 @@ class TrafficPlan:
                 self.baselines.pop(token, None)
         titles = {}
         for row, code, verify, local_fields, *_ in prepared:
-            if code and _scrapes_as_jav(row, code):
+            if western_artwork.scene_identity(row) is not None:
+                self._western_downloads(row, COLLECTED_FIELDS if verify else _missing_fields(row, local_fields))
+            elif code and _scrapes_as_jav(row, code):
                 title = titles.setdefault(code, dict(row=row, missing=set()))
-                title['missing'].update(COLLECTED_FIELDS if verify else _missing_fields(row, local_fields))
+                if self.stage != 'covers':
+                    title['missing'].update(COLLECTED_FIELDS if verify else _missing_fields(row, local_fields))
         for code, title in titles.items():
             self._downloads(code, title)
 
-    def finish(self, stage, code=None):
+    def _western_downloads(self, row, missing):
+        from .library_processing import _processing_libraries
+        route = self.remote.western_sources(row)
+        if route is None:
+            return
+        identity, sources = route
+        stages = _processing_libraries(self.config, self.stage)(row['path'])
+        metadata = self.stage != 'covers' and 'metadata' in stages and bool(missing)
+        cover = 'cover' in stages
+        requests = [(source, metadata) for source in sources if metadata or cover]
+        if row.get('id') is not None:
+            plan = self.remote._western_plan(row, missing if metadata else [], self.cover_root, (), cover)
+            if plan is None:
+                return
+            identity, requests, cover = plan
+        token = 'metadata:western:' + str(row.get('id') or row['path'])
+        for source, _metadata in requests:
+            if not self.remote._western_asks(identity.cache_key, source, cover):
+                continue
+            network = self._network(source)
+            cached = self.remote._cached_evidence((source,), identity.cache_key)
+            if not cached:
+                self._add(token, network, 3 * 250 * 1024)
+            if cover and (not cached or cached[0][1].get('image_url')):
+                self._add(token, network, self.cover_bytes)
+
+    def finish(self, stage, code=None, *, western_asset_id=None):
         from .library_processing import _provider_code
         if stage == 'metadata':
-            release = _provider_code(code)
+            release = f'western:{western_asset_id}' if western_asset_id is not None else _provider_code(code)
             if not release:
                 return
             tokens = ['metadata:' + release]
@@ -234,7 +278,6 @@ class TrafficPlan:
             self.refresh(list(self.assets))
 
     def remaining(self, rows):
-        from .library_processing import MAX_SOURCE_BYTES
         planned = dict.fromkeys(rows, 0)
         for unit in self.units.values():
             for key, amount in unit.items():
@@ -243,7 +286,7 @@ class TrafficPlan:
         download_keys = [key for key, row in rows.items() if not row['root']]
         outside = {key: sum(unit.get(key, 0) for unit in self.outside_budget.values()) for key in download_keys}
         wanted = sum(planned[key] - outside[key] for key in download_keys)
-        budget = max(0, MAX_SOURCE_BYTES - sum(rows[key]['used_bytes'] for key in download_keys))
+        budget = max(0, self.budget_bytes - sum(rows[key]['used_bytes'] for key in download_keys))
         if wanted > budget:
             remaining = budget
             for key in download_keys:

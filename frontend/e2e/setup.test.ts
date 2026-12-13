@@ -29,7 +29,7 @@ describe('首次运行页', { skip: origin && media && dataRoot ? false : '只�
 
   it('填错原位写回，改对后进入完成态', { timeout: 120_000 }, async () => {
     const viewport = VIEWPORTS.find((candidate) => candidate.name === 'desktop')!;
-    const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
+    const context = await browser.newContext({ viewport, reducedMotion: 'reduce', locale: 'zh-CN' });
     const problems: string[] = [];
     try {
       const page: Page = await context.newPage();
@@ -57,15 +57,25 @@ describe('首次运行页', { skip: origin && media && dataRoot ? false : '只�
       // 加载：题目到齐后表单出现，等待态结束，页面不横向溢出。
       const heading = page.getByRole('heading', { name: '欢迎使用 Peach' });
       await heading.waitFor({ state: 'visible', timeout: 15_000 });
+      // 第一步就能选语言：换界面语言整页重载成新语言，换回「自动」再按浏览器语言回到中文。
+      await page.locator('button[aria-labelledby~="setup-language-label"]').click();
+      await Promise.all([page.waitForEvent('load'), page.getByRole('option', { name: 'English', exact: true }).click()]);
+      await page.getByRole('heading', { name: 'Welcome to Peach' }).waitFor({ state: 'visible', timeout: 15_000 });
+      await page.locator('button[aria-labelledby~="setup-language-label"]').click();
+      await Promise.all([page.waitForEvent('load'), page.getByRole('option', { name: 'Auto', exact: true }).click()]);
+      await heading.waitFor({ state: 'visible', timeout: 15_000 });
+      assert.deepEqual((await layout(page)).offenders, []);
       await page.getByRole('button', { name: '开始设置', exact: true }).click();
       const folder = page.getByRole('textbox', { name: '媒体目录 1' });
       await folder.waitFor({ state: 'visible', timeout: 15_000 });
       assert.equal(await folder.inputValue(), '', '媒体目录由用户填写');
       await page.getByRole('button', { name: '我的媒体库 来源色：无颜色', exact: true }).click();
-      const paints = await page.locator('[data-library-colors] [data-accent-ball]').evaluateAll(elements =>
+      const palette = page.locator('[data-library-colors]');
+      const paints = await palette.locator('[data-accent-ball]').evaluateAll(elements =>
         elements.map(element => getComputedStyle(element).backgroundImage));
       assert.equal(new Set(paints).size, 12, '来源色板显示十二种独立颜色');
-      await page.keyboard.press('Escape');
+      await palette.getByRole('radio', { name: '无颜色', exact: true }).click();
+      await palette.waitFor({ state: 'detached' });
       assert.equal(await page.getByRole('textbox', { name: '数据库中的路径前缀' }).count(), 0,
         '普通首次设置不需要填写内部路径');
       await page.waitForFunction(() => !document.querySelector('[aria-busy="true"]'), undefined, { timeout: 15_000 });
@@ -78,6 +88,10 @@ describe('首次运行页', { skip: origin && media && dataRoot ? false : '只�
       await page.getByRole('button', { name: '选择数据目录' }).waitFor({ state: 'visible' });
       assert.deepEqual((await layout(page)).offenders, []);
 
+      await page.getByRole('button', { name: '稍后添加', exact: true }).click();
+      await page.getByRole('heading', { name: '在哪里使用 Peach？' }).waitFor();
+      await page.getByRole('button', { name: '返回', exact: true }).click();
+      await folder.waitFor({ state: 'visible' });
       await folder.fill(join(media, 'missing'));
       const selectedData = join(dataRoot, 'custom-data');
       await page.locator('#f-data_root').fill(selectedData);
@@ -90,18 +104,22 @@ describe('首次运行页', { skip: origin && media && dataRoot ? false : '只�
       await page.getByRole('option', { name: '自定义', exact: true }).waitFor();
       await page.getByRole('option', { name: '自定义', exact: true }).click();
       await page.locator('[data-trigger="Select"]').waitFor({ state: 'detached' });
-      const proxy = page.getByLabel('代理地址', { exact: true });
+      const proxy = page.locator('#setupProxyAddress');
+      assert.equal(await proxy.getAttribute('aria-required'), 'true');
+      // React Aria 的原生 input 隐藏在开关内部，按状态设值。
+      await page.getByRole('switch', { name: '访问密码' }).setChecked(false, { force: true });
+      await page.getByRole('button', { name: '继续', exact: true }).click();
+      await page.waitForFunction(() => document.activeElement?.id === 'setupProxyAddress');
+      assert.equal(await proxy.getAttribute('aria-invalid'), 'true');
       await proxy.fill('http://proxy.invalid');
+      await page.locator('[role="listbox"]').waitFor({ state: 'detached' });
       const mobileForm = VIEWPORTS.find((candidate) => candidate.name === 'mobile')!;
       await page.setViewportSize({ width: mobileForm.width, height: mobileForm.height });
       assert.deepEqual((await layout(page)).offenders, []);
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
 
-      // React Aria 的原生 input 是视觉隐藏的，点击落在外面那层画出来的开关上，所以按状态设值。
-
       // 填错：目录不存在、端口越界。
       const missing = join(media, 'missing');
-      await page.getByRole('switch', { name: '访问密码' }).setChecked(false, { force: true });
       await page.getByText('高级设置', { exact: true }).click();
       const port = page.locator('#f-port');
       await port.waitFor({ state: 'visible' });
@@ -144,6 +162,9 @@ describe('首次运行页', { skip: origin && media && dataRoot ? false : '只�
       await page.getByRole('button', { name: '完成设置' }).click();
       const acceptedResponse = await accepted;
       assert.equal(acceptedResponse.status(), 200, await acceptedResponse.text());
+      const answers = acceptedResponse.request().postDataJSON() as Record<string, unknown>;
+      assert.equal(answers.interface_language, 'auto');
+      assert.equal('library_sharing' in answers, false);
       assert.deepEqual(JSON.parse(await readFile(join(selectedData, 'secrets/follow/peach-proxy.json'), 'utf8')), {
         mode: 'proxy', proxy: 'socks5h://user:private-proxy@127.0.0.1:17890',
       });

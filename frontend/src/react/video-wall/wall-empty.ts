@@ -1,18 +1,20 @@
-import { emptyStateHtml } from '@peach/legacy/ui';
 import { unfilteredWallAddress } from './wall-route';
-import { catalogEmptyHtml } from '../../catalog-onboarding';
+import { catalogEmpty } from '../../catalog-onboarding';
+import { t } from '../../i18n';
+import type { EmptyStateContent } from '../components/empty-state-content';
+
+/** 「继续加载」那个去处的 `id`：播放墙按它续页。 */
+export const WALL_LOAD_MORE = 'wall-load-more';
 
 /** 媒体库、筛选结果与封面各自表达当前的空状态。 */
-export function wallEmptyHtml({ libraryEmpty, matches, hasMore, catalogEmpty }: {
-  libraryEmpty: boolean; matches: number; hasMore: boolean; catalogEmpty?: string;
-}): string {
-  if (libraryEmpty) return catalogEmpty || catalogEmptyHtml();
-  if (!matches) return emptyStateHtml('search', '没有符合筛选条件的视频', '清除筛选条件后查看全部视频。', {
-    actions: `<a class="geist-button primary" href="${unfilteredWallAddress()}">清除筛选</a>`,
-  });
-  return emptyStateHtml('image', '这些视频还没有封面', hasMore
-    ? '载入更多作品后继续浏览。' : '为作品补充封面后，可在播放墙中查看。', {
-    actions: '<a class="geist-button primary" href="/data-cleanup">补全封面</a>'
-      + (hasMore ? '<button type="button" class="geist-button" data-wall-load-more>加载更多</button>' : ''),
-  });
+export function wallEmpty({ libraryEmpty, matches, hasMore, catalogEmpty: shellEmpty }: {
+  libraryEmpty: boolean; matches: number; hasMore: boolean; catalogEmpty?: EmptyStateContent;
+}): EmptyStateContent {
+  if (libraryEmpty) return shellEmpty || catalogEmpty();
+  if (!matches) return { icon: 'search', title: t('catalog:wallEmpty.noMatches'), hint: t('catalog:wallEmpty.noMatchesHint'),
+    actions: [{ label: t('catalog:shared.clearFilters'), href: unfilteredWallAddress(), primary: true }] };
+  return { icon: 'image', title: t('catalog:wallEmpty.noCovers'),
+    hint: hasMore ? t('catalog:wallEmpty.loadMoreHint') : t('catalog:wallEmpty.addCoversHint'),
+    actions: [{ label: t('catalog:wallEmpty.fillCovers'), href: '/data-cleanup', primary: true },
+      ...hasMore ? [{ label: t('catalog:wallEmpty.loadMoreButton'), id: WALL_LOAD_MORE }] : []] };
 }

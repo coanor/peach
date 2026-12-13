@@ -69,7 +69,7 @@ describe('馆藏表格宽屏与选择操作', () => {
         const table = node.querySelector('table')!.getBoundingClientRect();
         const row = node.querySelector('[data-catalog-row]')!.getBoundingClientRect();
         const header = node.querySelector('thead')!.getBoundingClientRect();
-        const heights = [...node.querySelectorAll('[role="toolbar"] button')].map(button => button.getBoundingClientRect().height);
+        const heights = [...node.querySelectorAll('[role="toolbar"] :is([data-toolbar-search], [data-toolbar-actions] button)')].map(button => button.getBoundingClientRect().height);
         const others = [...node.querySelectorAll('thead th:not([data-key="name"])')]
           .reduce((sum, cell) => sum + cell.getBoundingClientRect().width, 0);
         return { available: scroll.clientWidth, table: table.width, row: row.width, header: header.width,
@@ -80,7 +80,7 @@ describe('馆藏表格宽屏与选择操作', () => {
       assert.ok(Math.abs(geometry.header - geometry.available) <= 1, JSON.stringify(geometry));
       assert.ok(geometry.name > 400, JSON.stringify(geometry));
       assert.ok(Math.abs(geometry.name + geometry.others - geometry.available) <= 2, JSON.stringify(geometry));
-      assert.ok(Math.max(...geometry.heights) - Math.min(...geometry.heights) <= 1, JSON.stringify(geometry));
+      assert.ok(geometry.heights.length >= 4 && Math.max(...geometry.heights) - Math.min(...geometry.heights) <= 1, JSON.stringify(geometry));
       const stars = await page.locator('[data-catalog-row]').first().locator('[data-catalog-rating]').evaluate(node => {
         const icon = node.querySelector('svg')!;
         const marker = document.createElement('span'); marker.style.color = 'var(--rating)'; node.append(marker);
@@ -123,8 +123,19 @@ describe('馆藏表格宽屏与选择操作', () => {
       await page.mouse.move(startX, y); await page.mouse.down();
       await page.mouse.move(box.x - 20, y, { steps: 10 }); await page.mouse.up();
       await page.locator('#selectMode').click();
-      await row.locator('label').waitFor();
-      await row.locator('label').click();
+      const label = row.locator('label[data-table-selection]');
+      const checkbox = label.getByRole('checkbox');
+      await label.scrollIntoViewIfNeeded();
+      const hit = await label.evaluate(node => {
+        const box = node.getBoundingClientRect();
+        const x = box.left - 6, y = box.top + box.height / 2;
+        const cell = node.closest('td')!.getBoundingClientRect();
+        return { x, y, hitsCheckbox: node.contains(document.elementFromPoint(x, y)), insideCell: x > cell.left };
+      });
+      assert.ok(hit.hitsCheckbox && hit.insideCell);
+      if (viewport.mobile) await page.touchscreen.tap(hit.x, hit.y);
+      else await page.mouse.click(hit.x, hit.y);
+      assert.equal(await checkbox.isChecked(), true);
       await page.locator('[data-batch-group="clear"]').click();
       await page.waitForFunction(() => !document.body.classList.contains('select-mode'));
       assert.equal(await scope.getByRole('checkbox').count(), 0);

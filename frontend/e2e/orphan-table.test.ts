@@ -15,9 +15,8 @@ describe('孤儿记录数据表', () => {
     try {
       const surface = (node: Element) => {
         const style = getComputedStyle(node);
-        return { shadow: style.boxShadow, border: style.border, radius: style.borderRadius };
+        return { shadow: style.boxShadow, border: style.borderTopWidth, radius: style.borderRadius };
       };
-      const fieldsetFace = await page.locator('#link-manager section').evaluate(surface);
       const items = Array.from({ length: 23 }, (_, index) => ({
         id: index + 1, name: `作品 ${23 - index}・很长的作品名称用于复核截断和操作区域`,
         code: '', location: 'pikpak', duration: 600, size: 10, vanished_at: 100,
@@ -43,7 +42,7 @@ describe('孤儿记录数据表', () => {
       assert.ok(widths.item! > widths.target! * 2, JSON.stringify(widths));
       assert.ok(widths.target! <= 144, JSON.stringify(widths));
       const tableFace = await page.locator('#orphan-records [data-data-table-panel]').evaluate(surface);
-      assert.deepEqual(tableFace, fieldsetFace, '数据表面板与管理卡片使用统一边线和阴影');
+      assert.deepEqual(tableFace, { shadow: 'none', border: '1px', radius: '16px' });
       const scroller = table.locator('..');
       assert.equal(await scroller.getAttribute('data-overlay-scrollbar'), 'true');
       if (viewport.mobile) {
@@ -80,10 +79,10 @@ describe('孤儿记录数据表', () => {
       await pagination.scrollIntoViewIfNeeded();
       await page.screenshot({ path: `../build/table-evidence/orphan-selected-${viewport.name}.png` });
       await section.getByRole('button', { name: '删除所选记录（2）', exact: true }).click();
-      await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
+      await page.getByRole('alertdialog').getByRole('button', { name: '取消', exact: true }).click();
       await table.locator('thead label:has(input[type="checkbox"])').click();
       await section.getByRole('button', { name: '删除所选记录（23）', exact: true }).click();
-      const dialog = page.getByRole('dialog');
+      const dialog = page.getByRole('alertdialog');
       const list = dialog.getByRole('list', { name: '所选记录', exact: true });
       await list.waitFor();
       assert.equal(await list.locator(':scope > li').count(), items.length);
@@ -91,12 +90,12 @@ describe('孤儿记录数据表', () => {
       const overflow = await list.evaluate(node => node.scrollHeight > node.clientHeight);
       assert.equal(overflow, true, '长清单在弹层内滚动');
       const edges = list.locator('..').locator(':scope > .ui-ov-edges');
-      await page.waitForFunction(() => !!document.querySelector('dialog .ui-can-scroll-bottom'));
+      await page.waitForFunction(() => !!document.querySelector('[data-confirm-modal] .ui-can-scroll-bottom'));
       assert.equal(await edges.locator('.ui-ov-edge-bottom').evaluate(node => getComputedStyle(node).visibility), 'visible');
       await list.evaluate(node => { node.scrollTop = node.scrollHeight / 2 });
-      await page.waitForFunction(() => !!document.querySelector('dialog .ui-can-scroll-top.ui-can-scroll-bottom'));
+      await page.waitForFunction(() => !!document.querySelector('[data-confirm-modal] .ui-can-scroll-top.ui-can-scroll-bottom'));
       await list.evaluate(node => { node.scrollTop = node.scrollHeight });
-      await page.waitForFunction(() => !!document.querySelector('dialog .ui-can-scroll-top:not(.ui-can-scroll-bottom)'));
+      await page.waitForFunction(() => !!document.querySelector('[data-confirm-modal] .ui-can-scroll-top:not(.ui-can-scroll-bottom)'));
       const box = await dialog.boundingBox();
       assert.ok(box && box.y >= 0 && box.y + box.height <= viewport.height);
       await dialog.screenshot({ path: `../build/table-evidence/orphan-confirm-${viewport.name}.png` });

@@ -44,26 +44,32 @@ class ParallelShardTests(unittest.TestCase):
             batches = runner.local_batches(names, 7)
         self.assertCountEqual([name for _, plan, _ in batches for shard in plan for name in shard], names)
         self.assertEqual(set(batches[0][1][0]), {'test_frontend_preflight.py', 'test_reference_updates.py'})
-        self.assertEqual(batches[1][2], 7)
-        for _, plan, jobs in batches[2:]:
+        self.assertEqual([stage for stage, _, _ in batches],
+                         ['快速门槛', 'test_frontend_build', 'test_web_e2e', '普通测试'])
+        self.assertEqual(batches[-1][2], 7)
+        for _, plan, jobs in batches[1:-1]:
             self.assertEqual((len(plan), len(plan[0]), jobs), (1, 1, 1))
 
-    def test_failed_gate_stops_serial_and_parallel_behavior_tests(self):
-        names = [Path('test_frontend_preflight.py'), Path('test_web_e2e.py')]
+    def test_failed_gate_still_reports_frontend_failures_before_stopping_later_tests(self):
+        names = [Path('test_frontend_preflight.py'), Path('test_frontend_build.py'),
+                 Path('test_web_e2e.py'), Path('test_web_ui.py')]
+        expected = [['test_frontend_preflight.py'], ['test_frontend_build.py']]
         for jobs in (1, 4):
+            results = [(False, 2, []), (False, 3, [])]
             with self.subTest(jobs=jobs), mock.patch.object(runner, 'selected_files', return_value=names), \
-                    mock.patch.object(runner, 'run_shards', return_value=(False, 2, [])) as execute, \
-                    mock.patch.object(runner, 'run_serial_suite', return_value=(False, 2, [])) as serial, \
-                    mock.patch.object(runner, 'save_file_seconds'), mock.patch.object(runner.test_history, 'append'), \
+                    mock.patch.object(runner, 'run_shards', side_effect=results) as execute, \
+                    mock.patch.object(runner, 'run_serial_suite', side_effect=results) as serial, \
+                    mock.patch.object(runner, 'save_file_seconds'), \
+                    mock.patch.object(runner.test_history, 'append') as history, \
                     redirect_stdout(io.StringIO()):
-                self.assertEqual(runner.run_local_suite(('web',), jobs), (False, 2, []))
+                self.assertEqual(runner.run_local_suite(('web',), jobs), (False, 5, []))
+            self.assertEqual(history.call_args.kwargs['files'], ['test_frontend_build', 'test_frontend_preflight'])
             if jobs == 1:
-                serial.assert_called_once()
-                self.assertEqual(serial.call_args.args[1], {Path('test_frontend_preflight.py')})
+                self.assertEqual([call.args[1] for call in serial.call_args_list],
+                                 [{Path(file) for file in stage} for stage in expected])
                 execute.assert_not_called()
             else:
-                execute.assert_called_once()
-                self.assertEqual(execute.call_args.kwargs['plan'], [['test_frontend_preflight.py']])
+                self.assertEqual([call.kwargs['plan'][0] for call in execute.call_args_list], expected)
 
     def test_phase_timings_include_failed_work(self):
         timings = {}
@@ -84,9 +90,17 @@ class ParallelShardTests(unittest.TestCase):
             def checkpoint(assigned, report, normal):
                 observed.append(normal)
                 return True
-            with redirect_stdout(io.StringIO()):
-                runner.run_shards(('checks',), jobs=1, shard_count=1, plan=[['test_a.py']],
-                                  spawn=spawn, checkpoint=checkpoint)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                passed, _, _ = runner.run_shards(('checks',), jobs=1, shard_count=1, plan=[['test_a.py']],
+                                                spawn=spawn, checkpoint=checkpoint)
+            self.assertEqual(passed, success and code == 0)
+            if not passed:
+                row = next(line for line in output.getvalue().splitlines() if line.startswith('分片失败明细：'))
+                details = json.loads(row.removeprefix('分片失败明细：'))
+                self.assertEqual(details['exit_code'], code)
+                self.assertEqual(details['files'], ['test_a.py'])
+                self.assertEqual(details['reported_success'], success)
             return observed
         for success, code, expected in ((False, 1, True), (False, 15, False), (True, 1, False), (True, 0, True)):
             with self.subTest(success=success, code=code):
@@ -95,6 +109,23 @@ class ParallelShardTests(unittest.TestCase):
     def test_imported_verification_code_belongs_to_this_workspace(self):
         self.assertEqual(Path(runner.__file__).resolve().parents[1], Path(__file__).resolve().parents[1])
         self.assertEqual(Path(evidence.__file__).resolve().parents[1], Path(__file__).resolve().parents[1])
+
+    def test_a_zero_exit_with_incomplete_coverage_reports_the_missing_proof(self):
+        def spawn(command, **kwargs):
+            path = Path(command[command.index('--timings') + 1])
+            path.write_text(json.dumps({'complete': True, 'success': True, 'count': 1,
+                                        'timings': [], 'files': {}, 'results': []}), encoding='utf8')
+            return mock.Mock(returncode=0, poll=lambda: 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            passed, _, _ = runner.run_shards(('checks',), jobs=1, shard_count=1,
+                plan=[['test_a.py']], spawn=spawn, checkpoint=lambda *_: False)
+        self.assertFalse(passed)
+        row = next(line for line in output.getvalue().splitlines() if line.startswith('分片失败明细：'))
+        details = json.loads(row.removeprefix('分片失败明细：'))
+        self.assertEqual(details['exit_code'], 0)
+        self.assertTrue(details['reported_success'])
+        self.assertFalse(details['coverage_complete'])
 
     def test_requested_parallelism_has_no_machine_slot_ceiling(self):
         live, peak = set(), [0]
@@ -301,6 +332,83 @@ class ReceiptFixture:
 
 
 class ReceiptTests(ReceiptFixture, unittest.TestCase):
+    def locale_fixture(self):
+        name = 'resources/locales/zh-CN/server.json'
+        repo = seed_repository(self.root / 'locale-repo', {
+            name: '{"release": {"notice": "通知文本", "unrelated": "正常文字"}, "error": {"query": "查询失败"}}\n',
+            'tests/test_tray.py': 'KEY = "server:release.notice"\n',
+            'tests/test_metadata_seesaa.py': 'EXPECTED = "上一次查询失败"\n',
+            'tests/test_metadata_library_extra.py': 'KEY = "server:release.unrelated"\n',
+            'tests/test_cli.py': 'VALUE = 1\n',
+            'tests/test_web_ui.py': 'VALUE = 1\n',
+        }, 'seed locale records')
+        return repo, name
+
+    def locale_coverage(self, repo, records, manifest):
+        context = {**self.context, 'manifest': manifest}
+        units = {path.name for path in runner.selected_files('full', root=repo)}
+        return test_resume.combine(repo, records, context, units,
+                                   lambda paths, **kwargs: runner.scopes_for_changes(paths, root=repo, **kwargs),
+                                   lambda scope: runner.selected_files(scope, root=repo))
+
+    def test_locale_resume_compares_the_distinct_entries_in_each_baseline(self):
+        repo, name = self.locale_fixture()
+        current = evidence.manifest(repo)
+        locale = repo / name
+        proof = {path.name: self.unit() for path in runner.selected_files('full', root=repo)}
+        locale.write_text('{"release": {"unrelated": "正常文字"}, "error": {"query": "查询失败"}}\n',
+                          encoding='utf-8')
+        older = self.record(proof, manifest=evidence.manifest(repo))
+        locale.write_text('{"release": {"notice": "通知文本", "unrelated": "正常文字"}, '
+                          '"error": {"query": "上一次查询失败{{name}}"}}\n', encoding='utf-8')
+        newer = self.record({name: self.unit(offset=1) for name in proof}, manifest=evidence.manifest(repo))
+        locale.write_text(current['locale_sources'][name], encoding='utf-8', newline='')
+
+        kept = self.locale_coverage(repo, [older, newer], current)
+        self.assertEqual(kept, {
+            'test_tray.py': newer['units']['test_tray.py'],
+            'test_metadata_seesaa.py': older['units']['test_metadata_seesaa.py'],
+            'test_metadata_library_extra.py': newer['units']['test_metadata_library_extra.py'],
+        })
+        self.assertEqual(self.locale_coverage(repo, [newer, older], current), kept)
+
+    def test_locale_resume_uses_all_readers_of_an_added_or_deleted_file(self):
+        repo, name = self.locale_fixture()
+        present = evidence.manifest(repo)
+        (repo / name).unlink()
+        absent = evidence.manifest(repo)
+        proof = {path.name: self.unit() for path in runner.selected_files('full', root=repo)}
+        for before, after in ((present, absent), (absent, present)):
+            with self.subTest(before_exists=name in before['files']):
+                kept = self.locale_coverage(repo, [self.record(proof, manifest=before)], after)
+                self.assertEqual(kept, {'test_metadata_seesaa.py': proof['test_metadata_seesaa.py']})
+
+    def test_locale_resume_rejects_lost_or_invalid_contents_and_mode_changes(self):
+        repo, name = self.locale_fixture()
+        locale = repo / name
+        before = evidence.manifest(repo)
+        locale.write_text('{"release": {"notice": "新通知"}}\n', encoding='utf-8')
+        after = evidence.manifest(repo)
+        locale.write_text('{"release": {"notice": false}}\n', encoding='utf-8')
+        malformed = evidence.manifest(repo)
+        locale.write_text(before['locale_sources'][name], encoding='utf-8', newline='')
+        evidence.git(repo, 'update-index', '--chmod=+x', name)
+        executable = evidence.manifest(repo)
+        tampered = {**before, 'locale_sources': {name: after['locale_sources'][name]}}
+        legacy = {key: value for key, value in before.items() if key != 'locale_sources'}
+        proof = {path.name: self.unit() for path in runner.selected_files('full', root=repo)}
+
+        state = evidence.digest([evidence.digest(legacy), self.context['environment']])
+        evidence.write(repo, state, (), success=True, elapsed=1, slowest=[], count=5,
+                       context={**self.context, 'manifest': legacy}, units=proof)
+        legacy_record = evidence.read(repo, state)
+        self.assertEqual(self.locale_coverage(repo, [legacy_record], before), proof)
+        for old, new in ((legacy_record, after), (self.record(proof, manifest=tampered), after),
+                         (self.record(proof, manifest=before), malformed),
+                         (self.record(proof, manifest=before), executable)):
+            with self.subTest(old_state=old.get('state'), new_locale=new['files'][name]):
+                self.assertEqual(self.locale_coverage(repo, [old], new), {})
+
     def test_history_planning_parses_each_test_once_and_rebuilds_for_new_inputs(self):
         tests = self.root / 'tests'
         tests.mkdir()
@@ -768,10 +876,12 @@ class ShardReportTests(unittest.TestCase):
                     time.sleep(.02)
                 self.assertTrue(path.exists())
                 self.assertIsNone(process.poll())
+                forced = set()
                 with redirect_stdout(io.StringIO()):
                     finished = test_shard_results.completed_processes({0: (process, None)}, Path(folder),
-                        {0: 0}, now=test_shard_results.EXIT_GRACE_SECONDS + 1)
+                        {0: 0}, now=test_shard_results.EXIT_GRACE_SECONDS + 1, forced=forced)
                 self.assertEqual(finished, [0])
+                self.assertEqual(forced, {0})
                 self.assertIsNotNone(process.poll())
             finally:
                 if process.poll() is None:
@@ -780,7 +890,8 @@ class ShardReportTests(unittest.TestCase):
 
 class SubprocessResumeTests(unittest.TestCase):
     def invoke(self, repo, scope, *options):
-        env = {**os.environ, 'GITHUB_ACTIONS': 'false', 'CI': ''}
+        # 夹具仓库的运行只验证续跑，不去排本机真实的整机名额。
+        env = {**os.environ, 'GITHUB_ACTIONS': 'false', 'CI': '', 'PEACH_TEST_SLOTS_HELD': str(os.getpid())}
         for key in ('PEACH_TEST_FOCUS', 'PEACH_E2E_FILES', 'PEACH_VITEST_FILES'):
             env.pop(key, None)
         return fixture_process([sys.executable, '-X', 'utf8', str(repo / 'entry.py'),
@@ -795,11 +906,14 @@ class SubprocessResumeTests(unittest.TestCase):
     def check_resume_after_failure(self, scope, *options, check_full_modes=False):
         source = Path(__file__).resolve().parents[1]
         modules = ('test_runner', 'test_evidence', 'test_history', 'test_resume', 'test_run_progress',
-                   'test_shard_results', 'test_environment_identity', 'test_focus', 'change_impact', 'test_inputs')
+                   'test_shard_results', 'test_environment_identity', 'test_focus', 'change_impact', 'test_inputs',
+                   'test_slots')
         files = {'scripts/__init__.py': '', '.gitignore': 'build/\nruntime/\n__pycache__/\n*.pyc\n',
                  '.gitattributes': '* text=auto eol=lf\n'}
         files.update({'scripts/' + name + '.py': (source / 'scripts' / (name + '.py')).read_text(encoding='utf8')
                       for name in modules})
+        # 运行器在导入时读选测登记表。
+        files['scripts/scope_registry.toml'] = (source / 'scripts/scope_registry.toml').read_text(encoding='utf8')
         files['entry.py'] = (
             'from scripts import test_runner as runner\nraise SystemExit(runner.main())\n')
         sample = ('from pathlib import Path\nimport unittest\nclass Suite(unittest.TestCase):\n'
@@ -954,7 +1068,7 @@ class VerificationTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}))
         self.enterContext(mock.patch.object(coordinator, "require_pull_request", side_effect=
             lambda worker, branch, target, head: {"url": "https://github.com/example/peach/pull/1",
-                                                  "head": head, "base": target}))
+                                                  "head": head, "base": target, "refs": []}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -974,7 +1088,6 @@ class VerificationTests(unittest.TestCase):
         (worker / "README.zh-CN.md").write_text("Test content\n", encoding="utf-8")
         evidence.git(worker, "add", "README.md", "README.zh-CN.md")
         evidence.git(worker, "commit", "-m", "docs: test", "-m",
-                     "README-Impact: updated; 测试文档\n"
                      "Co-Authored-By: Codex (GPT-5.5) <noreply@openai.com>")
         return worker, item["branch"]
 
@@ -1452,8 +1565,36 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(runner.scopes_for_changes(["web/app.js", "src/peach/follow.py"])[0],
                          ("follow", "web"))
         for path in ("pyproject.toml", "scripts/test_runner.py", "scripts/test_evidence.py", 'scripts/test_focus.py',
-                     "uv.lock", "src/peach/unknown.py"):
+                     "scripts/test_slots.py", "uv.lock", "src/peach/unknown.py"):
             self.assertEqual(runner.scopes_for_changes([path])[0], ("full",))
+
+    def test_auto_executes_and_records_an_exact_locale_reader_outside_default_scopes(self):
+        name = 'resources/locales/zh-CN/server.json'
+        locale = self.repo / name
+        locale.parent.mkdir(parents=True)
+        locale.write_text('{"release": {"notice": "Initial release notice"}}', encoding='utf-8')
+        tests = self.repo / 'tests'
+        tests.mkdir()
+        (tests / 'test_tray.py').write_text('KEY = "server:release.notice"\n', encoding='utf-8')
+        (tests / 'test_cli.py').write_text('VALUE = 1\n', encoding='utf-8')
+        (tests / 'test_web_ui.py').write_text('VALUE = 1\n', encoding='utf-8')
+        self.git('add', '--', name, 'tests/test_tray.py', 'tests/test_cli.py', 'tests/test_web_ui.py')
+        self.git('commit', '-m', 'test: seed locale readers')
+        locale.write_text('{"release": {"notice": "Updated release notice"}}', encoding='utf-8')
+
+        selected = runner.selected_files
+        with redirect_stdout(io.StringIO()), mock.patch.object(runner, 'ROOT', self.repo), \
+                mock.patch.object(runner, 'selected_files', side_effect=lambda scope, **_: selected(scope, root=self.repo)), \
+                mock.patch.object(runner, 'environment_preflight'), \
+                mock.patch.object(runner, 'run_local_suite', return_value=(True, 3, [])) as run:
+            args = ['--scope', 'auto', '--base', 'HEAD']
+            self.assertEqual(runner.main(args), 0)
+            self.assertEqual(run.call_args.args[0], ('tooling', 'web', 'test_tray.py'))
+            self.assertIn('test_tray.py', run.call_args.kwargs['progress'].modules)
+            self.assertEqual(runner.main(args), 0)
+        run.assert_called_once()
+        record = evidence.read(self.repo, evidence.key(self.repo))
+        self.assertTrue(evidence.covers(record, ('tooling', 'web', 'test_tray.py')))
 
     def test_runner_reuses_success_and_fresh_failure_invalidates_it(self):
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()), \
@@ -1504,7 +1645,7 @@ class VerificationTests(unittest.TestCase):
                 mock.patch.object(runner, "GATE_TESTS", frozenset()), \
                 mock.patch.object(runner, "run_shards", return_value=(True, 7, [])) as shards:
             self.assertEqual(runner.main(["--scope", "full", "--jobs", "1"]), 0)
-        self.assertEqual([call.kwargs['shard_count'] for call in shards.call_args_list], [4, 1, 1])
+        self.assertCountEqual([call.kwargs['shard_count'] for call in shards.call_args_list], [4, 1, 1])
         self.assertTrue(all(call.kwargs['jobs'] == 1 for call in shards.call_args_list))
         self.assertCountEqual([name for call in shards.call_args_list for group in call.kwargs['plan'] for name in group],
                               [path.name for path in runner.selected_files('full')])
@@ -1626,7 +1767,7 @@ class VerificationTests(unittest.TestCase):
     def test_full_run_retains_unaffected_files_then_completes_with_auto(self):
         mapping = {"full": ("test_checks.py", "test_web.py"), "checks": ("test_checks.py",),
                    "web": ("test_web.py",)}
-        select = lambda scope: tuple(Path(name) for name in mapping.get(scope, ()))
+        select = lambda scope, **_: tuple(Path(name) for name in mapping.get(scope, ()))
 
         def mutate(*args, **kwargs):
             (self.repo / "README.md").write_text("检查期间的文档修订\n", encoding="utf-8")

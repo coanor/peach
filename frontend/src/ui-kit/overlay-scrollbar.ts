@@ -40,7 +40,7 @@ export function refreshOverlayScrollbars(root:HTMLElement):void{
  * 返回一个手动重算函数，给那些既不改容器尺寸也不改子树的情形（例如换字体后重排）。
  */
 export function attachOverlayScrollbar(
-  container: HTMLElement | null, { variant = '', axes: requestedAxes }: { variant?: string; axes?: readonly Lane['axis'][] } = {},
+  container: HTMLElement | null, { variant = '', axes: requestedAxes, position }: { variant?: string; axes?: readonly Lane['axis'][]; position?: string | undefined } = {},
 ): OverlayScrollbar | null {
   if(!container)return null;
   if(container.dataset.overlayScrollbar){
@@ -49,8 +49,8 @@ export function attachOverlayScrollbar(
   }
   const root=container===document.documentElement;
   const axes=root?['y'] as const:requestedAxes??['y','x'] as const;
-  const style=getComputedStyle(container);
-  const internal=!root&&(style.position==='absolute'||style.position==='fixed'||container.matches('dialog,[popover]'));
+  const containerPosition=position??getComputedStyle(container).position;
+  const internal=!root&&(containerPosition==='absolute'||containerPosition==='fixed'||container.matches('dialog,[popover]'));
   const host=root?document.body:internal?container:container.parentElement;
   if(!host)return null;
   container.dataset.overlayScrollbar='true';
@@ -71,6 +71,7 @@ export function attachOverlayScrollbar(
     const track=document.createElement('div');
     // 两个类名写全，别拼 `ov-${axis}`：样式表的选择器要能在源码里查到消费者。
     track.className=`ovtrack ${axis==='y'?'ov-y':'ov-x'}${variant?` ${variant}`:''}`;
+    track.dataset.overlayScrollbarAxis=axis;
     track.dataset.overlayTrack=axis;
     track.hidden=true;
     const thumb=document.createElement('div');
@@ -167,6 +168,8 @@ export function attachOverlayScrollbar(
     const g=measure();
     verticalRange=g.contentHeight-g.height;
     if(edges){
+      const modalBody=container.dataset.modalBody;
+      if(modalBody!==undefined)edges.dataset.modalEdges=modalBody;
       edges.style.left=`${g.left}px`;
       edges.style.top=`${g.top}px`;
       edges.style.width=`${g.width}px`;

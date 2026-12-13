@@ -61,7 +61,8 @@ export interface ManagedOpenOptions {
  *  晚一拍就是一帧空白。为假是就地更新，照常排进下一次渲染。 */
 type ManagedListener = (entries: readonly ManagedEntry[], sync: boolean) => void;
 
-interface Pending { revision: number; controller: AbortController }
+/* `page`：登记键是路径，这一趟是换页；页面内组件与常驻组件的取数不算。 */
+interface Pending { revision: number; controller: AbortController; page: boolean }
 
 /* 路由树接上取数之前，打开都等在这里；接上的那一份装载失败时，等着的打开跟着失败。 */
 let connect: (ready: Promise<ManagedPrefetch>) => void = () => {};
@@ -77,6 +78,25 @@ const entries = new Map<Element, ManagedEntry>();
 const pending = new Map<Element, Pending>();
 let revision = 0;
 const listeners = new Set<ManagedListener>();
+const loadingListeners = new Set<(loading: boolean) => void>();
+let loading = false;
+
+/** 有一页还在取首屏：换页进度条（`navigation-progress.ts`）读它。 */
+export const managedLoading = (): boolean => loading;
+
+/** 订阅「有一页还在取首屏」的变化，只在真假翻转时通知。 */
+export function listenManagedLoading(listener: (loading: boolean) => void): () => void {
+  loadingListeners.add(listener);
+  return () => { loadingListeners.delete(listener) };
+}
+
+/* `pending` 每次增删之后调。 */
+function settleLoading(): void {
+  const next = [...pending.values()].some((inflight) => inflight.page);
+  if (next === loading) return;
+  loading = next;
+  for (const listener of [...loadingListeners]) listener(loading);
+}
 
 /** 路由树装载时接上取数。只认第一次。 */
 export function connectManagedRoutes(ready: Promise<ManagedPrefetch>): void {
@@ -111,6 +131,7 @@ export async function openManagedRoute(path: string, props: object, options: Man
   const { container } = options;
   pending.get(container)?.controller.abort();
   pending.delete(container);
+  settleLoading();
   if (!options.isCurrent()) return false;
   const previous = entries.get(container);
   if (options.reuse && previous?.host.isConnected) {
@@ -120,8 +141,9 @@ export async function openManagedRoute(path: string, props: object, options: Man
     return true;
   }
   revision += 1;
-  const mine: Pending = { revision, controller: new AbortController() };
+  const mine: Pending = { revision, controller: new AbortController(), page: path.startsWith('/') && !options.resident };
   pending.set(container, mine);
+  settleLoading();
   const load = preload;
   preload = null;
   load?.();
@@ -137,6 +159,7 @@ export async function openManagedRoute(path: string, props: object, options: Man
   }
   if (pending.get(container) !== mine) return false;
   pending.delete(container);
+  settleLoading();
   if (!options.isCurrent()) return false;
   options.beforePlace?.();
   releaseManagedRoute(container);
@@ -155,7 +178,8 @@ export async function openManagedRoute(path: string, props: object, options: Man
  *  新建、还不在文档里的节点时（沉浸模式、设置面板），由它挂进文档，节点与首帧一起出现。
  *
  *  每座只在壳启动（或第一次用到）时打开一次。之后壳经它的命令式句柄推内容，组件订阅自己的 store；
- *  抛错后错误边界只卸组件，这一面空到刷新为止，句柄照旧可调、不抛。 */
+ *  抛错后错误边界只卸组件，这一面空到刷新为止，句柄照旧可调、不抛。不在下一次推内容时自动重开：重开要等一次
+ *  异步打开，那一次句柄就不再是返回前画完，调用方紧接着读到的是旧结构。 */
 export function openResidentSurface(
   name: string, container: HTMLElement, place: (container: HTMLElement) => HTMLElement = () => container,
 ): Promise<boolean> {
@@ -190,6 +214,7 @@ export function releaseManagedRoute(container: Element, ...more: Element[]): voi
     if (inflight) {
       inflight.controller.abort();
       pending.delete(target);
+      settleLoading();
     }
     const shown = entries.get(target);
     if (shown) {

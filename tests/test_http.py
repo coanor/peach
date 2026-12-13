@@ -13,14 +13,15 @@ from peach.http import (CurlCffiTransport, HttpRequest, HttpResponse, HttpxTrans
                         body_text, response_text)
 from peach.user_agent import USER_AGENT
 from peach import peach_proxy
+from peach.user_messages import UserValueError
 
 
 class PeachProxyTests(unittest.TestCase):
     def test_proxy_conflict_is_reported_on_outbound_request_and_leaves_local_startup_available(self):
-        with patch.object(peach_proxy, 'client_options', side_effect=ValueError('请选择 Peach 代理')):
+        with patch.object(peach_proxy, 'client_options', side_effect=UserValueError('errors.peachProxy.conflict')):
             for transport in (HttpxTransport(), CurlCffiTransport(impersonate='chrome')):
                 try:
-                    with self.assertRaisesRegex(ValueError, '请选择 Peach 代理'):
+                    with self.assertRaisesRegex(ValueError, '选择 Peach 代理'):
                         transport(HttpRequest('GET', 'https://example.invalid', {}), 2, 100)
                 finally:
                     transport.close()
@@ -68,6 +69,27 @@ class PeachProxyTests(unittest.TestCase):
             root = Path(folder).resolve()
             peach_proxy.save(root, {"mode": "environment"})
             self.assertEqual(peach_proxy.client_options(root), {"trust_env": True})
+
+    def test_website_proxy_defaults_to_system_and_keeps_its_selection_on_legacy_saves(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            address = "http://127.0.0.1:17890"
+            legacy = {"mode": "proxy", "proxy": address}
+            self.assertEqual(peach_proxy.save(root, legacy)["website_mode"], "environment")
+            self.assertEqual(peach_proxy.website_client_options(root), {"trust_env": True})
+            for mode, expected in (
+                ("direct", {"trust_env": False}),
+                ("peach", {"trust_env": False, "proxy": address}),
+                ("environment", {"trust_env": True}),
+            ):
+                with self.subTest(mode=mode):
+                    self.assertEqual(peach_proxy.save(root, {**legacy, "website_mode": mode})["website_mode"], mode)
+                    self.assertEqual(peach_proxy.save(root, legacy)["website_mode"], mode)
+                    with patch("httpx.Client") as factory:
+                        peach_proxy.website_client(root=root)
+                    self.assertEqual(factory.call_args.kwargs, {**expected, "headers": None})
+            with self.assertRaises(UserValueError):
+                peach_proxy.save(root, {**legacy, "website_mode": "proxy"})
 
     def test_read_url_preserves_script_network_failure_handling_and_exception_chain(self):
         failure = httpx.ConnectError('private proxy address')

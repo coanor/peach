@@ -8,7 +8,6 @@
 .index .ihead h2{margin:0}
 .index .ihead h2,.index .ihead [data-tag-mode]{flex:none}
 .indexheading{display:inline-flex;align-items:center}
-.index .ihead .geist-search{flex:1;max-width:320px;margin-left:auto}
 #indexCount{color:var(--muted)}
 .igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:16px 10px}
 .icell{display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;
@@ -41,4 +40,7 @@
   /* 公司格放宽一档是给标识换宽度，手机上 343px 只装得下一列，整块卡横着铺满，
      标识却还是那 70px：这一档换不来更大的标识，只换来一屏三家。收回人格那一档，两列。 */
   .igrid[data-cells="company"]{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+}
+@media (max-width:360px){
+  .index .ihead,.index [data-index-page] [data-index-head]{column-gap:4px}
 }

@@ -5,16 +5,19 @@ import { useRef } from 'react';
 
 import { avatarInner } from '@peach/card-art';
 
+import { Focusable } from 'react-aria-components';
 import { Button } from '@/components/base/buttons/button';
+import { Tooltip, TooltipTrigger } from '@/components/base/tooltip/tooltip';
 import { Checkbox } from '@/components/base/checkbox/checkbox';
 import { Chip } from '@/components/base/badges/chip';
-import { LinkButton } from '@/components/base/buttons/link-button';
 import { cx } from '@/utils/cx';
 import { cardClass } from '../components/card';
 import { FIELDSET_FOOT } from '../components/fieldset-layout';
 import { EmptyState } from '../components/empty-state';
+import { rowSelectionOperation, useWorkContextMenu, type WorkContextOperation } from '../components/work-context-menu';
 import { useOverlayScrollbar } from '../components/overlay-scrollbar';
-import { RiImageLine } from '@remixicon/react';
+import { RiArrowGoBackLine, RiCheckLine, RiEyeOffLine, RiImageLine, RiTimeLine, RiUserLine } from '@remixicon/react';
+import { OpenDetailsIcon } from '../components/action-icons';
 import { busyProps } from '../settings/use-action';
 import { CandidateChoices, PendingGenres } from './candidate-form';
 import { ComparisonText } from './comparison-text';
@@ -24,10 +27,12 @@ import { REVIEW_DECISION_LABELS } from './review';
 import {
   canApprove, ENTITY_REVIEW_KINDS, rowEvidence, rowFieldName, rowSubject, rowTags, rowTitle,
 } from './review';
+import { t } from '../../i18n';
+import { Note } from '../components/note';
 
 /* 卡面与管理页同层；来源选择是卡内唯一带单选边框的表单。 */
 const CARD = cardClass({
-  variant: 'filled', padding: 'none', bordered: 'soft', className: 'flex flex-col overflow-hidden',
+  variant: 'filled', padding: 'none', className: 'flex flex-col overflow-hidden',
 });
 
 /* 卡头那一行的行高：字段名是一枚 caption Chip（12/16 加上下各 4），24px 由它定。标题、
@@ -40,7 +45,7 @@ const COMPARISON_SHOWN = 2;
 /* 一排卡等高，长出来的那部分在卡内滚。高度随内容走的话，一行里几张卡参差不齐，
    眼睛要在每张卡上重新找「判定」在哪；身份回配那一类要放下来源图和样本列表，高一档。 */
 const CARD_HEIGHT = (category: ReviewCategory) =>
-  (category === 'western_identity' ? 'h-review-card-tall' : 'h-review-card');
+  (category === 'western_identity' ? 'sm:h-review-card-tall' : 'sm:h-review-card');
 
 export interface CardHandlers {
   openItem(id: number): void;
@@ -100,7 +105,7 @@ export function ReviewCard(props: ReviewCardProps) {
         ))}
         {comparison.length > COMPARISON_SHOWN
           ? <p className="text-body-2-regular text-text-secondary">
-              {`另有 ${(comparison.length - COMPARISON_SHOWN).toLocaleString()} 部对照作品`}
+              {t('manage:reviewCard.moreComparison', { count: comparison.length - COMPARISON_SHOWN })}
             </p>
           : null}
       </div>
@@ -128,8 +133,8 @@ export function ReviewCard(props: ReviewCardProps) {
         ? <AssetPicker assets={assets} picked={choice.assets} locked={locked}
             onPicked={(next) => onChoice({ ...choice, assets: next })} />
         /* 空白一片会被当成界面坏了。真实原因是这些作品还没抽帧，说清楚比留白好。 */
-        : <EmptyState size="compact" icon={RiImageLine} title="这批作品尚未抽帧">
-            {`${row.video_count || ''} 条作品还没有可用预览；批准后仍会按所选资料写入标签。`}
+        : <EmptyState size="compact" icon={RiImageLine} title={t('manage:reviewCard.noFramesTitle')}>
+            {row.video_count ? t('manage:reviewCard.noFramesBody', { count: row.video_count }) : t('manage:reviewCard.noFramesBodyUncounted')}
           </EmptyState>)
       : category === 'fc2_similarity'
         ? null
@@ -146,15 +151,49 @@ export function ReviewCard(props: ReviewCardProps) {
       ? <h4 className={cx(HEADING_LINE, 'flex-wrap gap-2')}>
           {/* Chip 自己不截断：外面套一层封顶的裁切框，超长的字段名不撑出卡外，全文在 title 里。 */}
           <span title={fieldName} className="flex max-w-full min-w-0 overflow-hidden rounded-md"><Chip variant="caption" color="neutral">{fieldName}</Chip></span>
-          <span title={subject} className="min-w-0 truncate text-body-medium text-text-primary">{subject}</span>
+          <span title={subject} className="min-w-0 wrap-anywhere text-body-medium text-text-primary sm:truncate">{subject}</span>
         </h4>
       : <h4 className={HEADING_LINE}>
-          <span title={title} className="min-w-0 truncate text-body-medium text-text-primary">{title}</span>
+          <span title={title} className="min-w-0 wrap-anywhere text-body-medium text-text-primary sm:truncate">{title}</span>
         </h4>;
 
+  const menu = useWorkContextMenu();
+  const operations: WorkContextOperation[] = [];
+  if (comparison.length <= 1) {
+    if (asEntity) {
+      operations.push({ id: 'entity', label: subjectName, icon: RiUserLine,
+        run: () => handlers.openEntity(subjectKind, subjectName) });
+    } else if (row.asset_id) {
+      const assetId = row.asset_id;
+      operations.push({ id: 'open', label: t('catalog:mediaActions.open'), icon: OpenDetailsIcon,
+        run: () => handlers.openItem(assetId) });
+    }
+  }
+  if (!locked) {
+    operations.push(rowSelectionOperation(selected, () => onSelect(false, !selected)));
+    if (queueView !== 'ignored') {
+      operations.push({ id: 'approve', label: t('manage:reviewDecision.approve'), icon: RiCheckLine,
+        disabled: busy || !approvable, run: () => onDecide('approved') });
+    }
+    operations.push(queueView === 'pending'
+      ? { id: 'later', label: t('manage:reviewDecision.later'), icon: RiTimeLine, disabled: busy, run: () => onDecide('skipped') }
+      : { id: 'restore', label: t('manage:reviewDecision.moveToPending'), icon: RiArrowGoBackLine, disabled: busy, run: () => onDecide('restore') });
+    if (queueView !== 'ignored') {
+      operations.push({ id: 'ignore', label: t('manage:shared.ignore'), icon: RiEyeOffLine,
+        disabled: busy, run: () => onDecide('rejected') });
+    }
+  }
+  const context = { key: row.item_key, operations };
   return (
-    <section aria-label={title} data-review-key={row.item_key}
-      className={cx(CARD, CARD_HEIGHT(category))}>
+    <section aria-label={title} data-review-key={row.item_key} data-rectangle-key={row.item_key} tabIndex={-1}
+      className={cx(CARD, CARD_HEIGHT(category))}
+      onContextMenu={event => {
+        if (!(event.target as Element).closest('input, textarea, select, [contenteditable]')) menu.onContextMenu(event, context);
+      }}
+      onKeyDown={event => {
+        if (!(event.target as Element).closest('input, textarea, select, [contenteditable]')) menu.onKeyDown(event, context);
+      }}>
+      {menu.menu}
       <header className="flex min-w-0 shrink-0 items-center gap-2 border-b border-separator-border px-5 py-4">
         {locked ? null : (
           /* 勾选框只有 16px，标题那行 24px。两个都按 24px 各自居中，中线才落在一条上——
@@ -162,7 +201,7 @@ export function ReviewCard(props: ReviewCardProps) {
           <span className={cx(HEADING_LINE, 'shrink-0')}
             onPointerDownCapture={(event) => { range.current = event.shiftKey }}
             onKeyDownCapture={(event) => { range.current = event.shiftKey }}>
-            <Checkbox isSelected={selected} aria-label={`选择 ${title}`}
+            <Checkbox isSelected={selected} aria-label={t('manage:reviewCard.selectItem', { title })}
               onChange={(on) => onSelect(range.current, on)} />
           </span>
         )}
@@ -174,51 +213,51 @@ export function ReviewCard(props: ReviewCardProps) {
           外面这一层只为放那条覆盖式滚动条的轨道：它按 `absolute` 铺，得有一个只裹着
           滚动块本身的定位祖先，否则会跑到整页的右边缘去。 */}
       <div className="relative mx-5 flex min-w-0 min-h-0 flex-1 flex-col">
-        <div ref={body} className="flex min-w-0 min-h-0 flex-1 flex-col gap-4 overflow-y-auto py-4">
+        <div ref={body} className="flex min-w-0 min-h-0 flex-1 flex-col gap-4 py-4 sm:overflow-y-auto">
           {/* 数据库规范名当标题，抓取来源给的写法（多为罗马音）留作副标题。 */}
           {row.source_name
-            ? <p className="text-body-2-regular text-text-secondary">{`来源写法：${row.source_name}`}</p>
+            ? <p className="text-body-2-regular text-text-secondary">{t('manage:reviewCard.sourceSpelling', { name: row.source_name })}</p>
             : null}
           {/* 实体类卡片的作品数已经写在创作者入口里，这里再写一遍就是同一个数字两处。 */}
           {!asEntity && (row.board || row.assets)
             ? <p className="text-body-2-regular text-text-secondary">
-                {`对照文件：${Number(row.video_count || row.assets || 0).toLocaleString()}`}
+                {t('manage:reviewCard.comparisonFiles', { count: Number(row.video_count || row.assets || 0) })}
               </p>
             : null}
           {!asEntity && origin ? origin : null}
-          {metadata && (evidence || row.current_value !== undefined) ? <div role="region" aria-label="当前信息"
+          {metadata && (evidence || row.current_value !== undefined) ? <div role="region" aria-label={t('manage:reviewCard.currentInfo')}
             className="flex min-w-0 flex-col gap-1 border-b border-separator-border pb-4">
             <div className="flex flex-wrap items-center gap-2">
-              <h5 data-copy-key="review.card.current_value" className="text-caption-1-medium text-text-secondary">当前值</h5>
+              <h5 data-copy-key="review.card.current_value" className="text-caption-1-medium text-text-secondary">{t('manage:reviewCard.currentValue')}</h5>
               {row.current_owner?.startsWith('user:') || row.current_owner?.startsWith('review:')
-                ? <Chip variant="caption" color="neutral">人工确认</Chip> : null}
+                ? <Chip variant="caption" color="neutral">{t('manage:reviewCard.manuallyConfirmed')}</Chip> : null}
             </div>
             <p className="text-body-2-regular text-text-primary wrap-anywhere">
               {row.current_value === undefined ? evidence : row.current_value
                 ? <ComparisonText value={row.current_value}
                     reference={(row.candidates?.find(candidate => candidate.candidate_key === choice.candidateKey)
                       || row.candidates?.[0])?.display_value} />
-                : '尚无资料'}
+                : t('manage:reviewCard.noMetadata')}
             </p>
             {row.videos !== undefined ? <p className="text-caption-1-regular text-text-secondary">
-              {`${Number(row.videos).toLocaleString()} 个${row.asset_path ? '匹配文件' : '同番号文件'}`}
+              {t(row.asset_path ? 'manage:reviewCard.matchingFiles' : 'manage:reviewCard.sameCodeFiles', { count: Number(row.videos) })}
             </p> : null}
           </div> : null}
           {tags.length || category === 'creator_tags' ? (
             <div className="flex flex-wrap gap-1">
               {tags.length
                 ? tags.map((tag) => <Chip key={tag} variant="caption" color="soft">{tag}</Chip>)
-                : <small className="text-body-2-regular text-text-secondary">暂无待确认标签</small>}
+                : <small className="text-body-2-regular text-text-secondary">{t('manage:reviewCard.noPendingTags')}</small>}
             </div>
           ) : null}
           {metadata ? <div className="flex flex-wrap items-center justify-between gap-2">
             <h5 className="text-caption-1-medium text-text-secondary">
-              <span data-copy-key="review.card.candidate_sources">候选来源</span>{` · ${row.candidates?.length || 0}`}
+              <span data-copy-key="review.card.candidate_sources">{t('manage:reviewCard.candidateSources')}</span>{` · ${row.candidates?.length || 0}`}
             </h5>
             {row.current_value || (row.candidates?.length || 0) > 1 ? <span
               data-copy-key={row.current_value ? 'review.card.compare_current' : 'review.card.compare_sources'}
               className="text-caption-1-regular text-text-tertiary">
-              {row.current_value ? '与当前值比较' : '来源间差异'}
+              {row.current_value ? t('manage:reviewCard.comparedToCurrent') : t('manage:reviewCard.sourceDifferences')}
             </span> : null}
           </div> : null}
           {preview}
@@ -230,19 +269,25 @@ export function ReviewCard(props: ReviewCardProps) {
       </div>
 
       <footer className={cx(FIELDSET_FOOT.stack, 'shrink-0')}>
-        {queueView !== 'ignored' ? <LinkButton variant="secondary" size="small" className="me-auto" disabled={locked} {...busyProps(busy)}
-          onClick={() => onDecide('rejected')}>忽略</LinkButton> : null}
+        {queueView !== 'ignored' ? <Button variant="ghost" size="small" className="me-auto" disabled={locked} {...busyProps(busy)}
+          onClick={() => onDecide('rejected')}>{t('manage:shared.ignore')}</Button> : null}
         {queueView === 'pending' ? <Button variant="secondary" size="small" disabled={locked} {...busyProps(busy)}
-          onClick={() => onDecide('skipped')}>稍后处理</Button> : <Button
+          onClick={() => onDecide('skipped')}>{t('manage:reviewDecision.later')}</Button> : <Button
           variant={queueView === 'ignored' ? 'primary' : 'secondary'} size="small" disabled={locked} {...busyProps(busy)}
-          onClick={() => onDecide('restore')}>恢复待处理</Button>}
-        {queueView !== 'ignored' ? <Button variant="primary" size="small" disabled={locked || !approvable} {...busyProps(busy)}
-          title={approvable ? undefined : '没有可采用的资料，可先保留或忽略'}
-          onClick={() => onDecide('approved')}>
-          {approvable ? '通过' : '不可通过'}
-        </Button> : null}
+          onClick={() => onDecide('restore')}>{t('manage:reviewDecision.moveToPending')}</Button>}
+        {queueView !== 'ignored' ? approvable
+          ? <Button variant="primary" size="small" disabled={locked} {...busyProps(busy)} onClick={() => onDecide('approved')}>
+            {t('manage:reviewDecision.approve')}
+          </Button>
+          /* 通不过时键仍可聚焦（`aria-disabled`，不是原生 disabled）：原因放在悬停与聚焦都能看到的提示里。 */
+          : <TooltipTrigger>
+            <Focusable>
+              <Button variant="primary" size="small" aria-disabled disabled={locked}>{t('manage:reviewCard.cannotApprove')}</Button>
+            </Focusable>
+            <Tooltip size="md">{t('manage:reviewCard.cannotApproveHint')}</Tooltip>
+          </TooltipTrigger> : null}
         {problem
-          ? <p role="status" className="w-full text-body-2-regular text-text-error-primary">{problem}</p>
+          ? <Note tone="error" className="w-full">{problem}</Note>
           : null}
       </footer>
     </section>

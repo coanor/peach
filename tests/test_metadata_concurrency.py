@@ -13,6 +13,87 @@ from peach.scraping_access import SourceBudgetExhausted, SourceTransport
 
 
 class CollectionConcurrencyTests(unittest.TestCase):
+    def test_collection_log_preserves_outcomes_redacts_failures_and_resumes(self):
+        """完整日志保留成功和保留封面的结果，恢复追加，错误参数不泄露凭据。"""
+        import json
+        from peach.collection_log import CollectionLog, attempt, bind
+        from peach.library_processing import CoverKept
+        from peach.user_messages import UserValueError
+        from peach.task_control import Cancelled
+        with TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / 'collection.jsonl'
+            state = {'job_id': 'collection-one'}
+            log = CollectionLog(path, state)
+            def report(event):
+                state['collection_preview'] = log.record(event)
+            with bind(report):
+                with attempt('javdb', 'JavDB', 'querying_metadata'):
+                    pass
+                with self.assertRaises(UserValueError), attempt('javbus', 'JavBus', 'querying_metadata'):
+                    raise UserValueError('errors.collectionPolicy.disabled',
+                                         {'token': 'private-value', 'url': 'https://private.invalid/?token=private-value'})
+                with self.assertRaises(CoverKept), attempt('cover', 'Cover', 'fetching_cover'):
+                    raise CoverKept('errors.libraryProcessing.coverNotImproved', {'width': 100, 'height': 200})
+                with self.assertRaises(Cancelled), attempt('javdb', 'JavDB', 'querying_metadata'):
+                    raise Cancelled()
+            events = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([event['status'] for event in events],
+                             ['running', 'success', 'running', 'failed', 'running', 'kept', 'running', 'cancelled'])
+            self.assertNotIn('private-value', path.read_text(encoding='utf-8'))
+            self.assertNotIn('private.invalid', path.read_text(encoding='utf-8'))
+            before = path.read_bytes()
+            log = CollectionLog(path, state, resume=True)
+            with bind(report), attempt('javdb', 'JavDB', 'querying_metadata'):
+                pass
+            self.assertTrue(path.read_bytes().startswith(before))
+            self.assertEqual(len(state['collection_preview']), 10)
+
+    def test_budget_skips_keep_each_assets_checkpoint_empty(self):
+        """两项都未轮到来源时，后返回的跳过决定不会覆盖先前那项。"""
+        from peach.library_processing import _SourceBudget
+        from peach.scraping_access import BUDGET_SPENT
+        remote = Mock()
+        remote.budget_spent.return_value = BUDGET_SPENT['requests']
+        remote.asks.return_value = True
+        state = {}
+        budget = _SourceBudget(remote, state)
+        rows = [{'id': 1}, {'id': 2}]
+        for row in rows:
+            self.assertTrue(budget.skips(row, 'ABC-123', ['title'], {'metadata'}, Path('.'), answered=()))
+        for row in rows:
+            self.assertEqual(budget.checkpointed(row, [('local', {}, Path('local.nfo'))]), [])
+        self.assertEqual(state['retryable_asset_ids'], [1, 2])
+        self.assertEqual(state['budget_skipped'], 2)
+
+    def test_worker_sessions_keep_upstream_settings_and_share_the_actual_budget(self):
+        """线程保留上游标签与水印选择，只有连接和作品缓存分开。"""
+        from peach.library_processing import _RemoteSession, SourceBudget
+        from peach.settings_file import PeachConfig
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            config = PeachConfig(root, root / 'config.toml', present=True)
+            database = Mock()
+            # 水印设置由上游自己的读取入口决定。
+            with patch('peach.library_processing.read_settings', return_value={'javdbCoverFallback': True}):
+                parent = _RemoteSession(config, None, Mock(), retrying=True, database=database,
+                                        budget=SourceBudget(2, 100, 30), routes={'censored': ('javdb',)})
+                parent.source_tags, parent.genre_decisions = True, {'existing': 'decision'}
+                parent._shared_budget = parent.provider().transport.inner
+                worker = parent.fork()
+                try:
+                    provider = worker.provider()
+                    self.assertIs(provider.transport.inner.budget, parent._shared_budget)
+                    self.assertIsNot(provider, parent.provider())
+                    self.assertTrue(provider.watermarked_covers)
+                    self.assertTrue(worker.source_tags)
+                    self.assertIs(worker.genre_decisions, parent.genre_decisions)
+                    self.assertIs(worker.database, database)
+                    self.assertFalse(worker._consult)
+                    self.assertEqual(worker._routes, parent._routes)
+                finally:
+                    worker.close()
+                    parent.close()
+
     def test_two_assets_overlap_and_publish_on_the_task_thread(self):
         """两项请求同时在途，回执仍在调用线程串行提交。"""
         barrier = threading.Barrier(2)
